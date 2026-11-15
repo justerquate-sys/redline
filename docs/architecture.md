@@ -1376,13 +1376,17 @@ open answers at once with the reason (nothing waits for an answer meant for some
 helper stopping end a playlist's listing at once (its yt-dlp process group is stopped). A playlist whose folder goes
 while it runs stops once, with that reason, instead of every remaining video failing. Each video of a playlist moves its
 count from one final state to the next (a Stop racing a finished download counts it once, as saved), and Retry acts only
-on a failure. Each MP3 names the download that wrote it (`TXXX:redline_job`): at start every unfinished download is checked
-for that file, and only it proves the download finished; waiting playlist videos found in the folder get a saved record
-with their file. A folder is checked again for about 12 s before it counts as gone (an external drive waking), a failed
+on a failure. Each MP3 names the download that wrote it (`TXXX:redline_job`): at start every unfinished download, and
+every one a Stop cancelled while it ran, is checked for that file, and only it proves the download finished; waiting
+playlist videos found in the folder get a saved record with their file. A folder away at start gets the same checks once
+it is back, before anything is downloaded into it, and a save that follows a Stop goes to disk at once. A folder is looked for every quarter second for 12 s before it counts as gone (an external drive waking), a failed
 write is classified by checking the folder again (gone, away a moment, or full), and Retry on a stopped playlist's video
 leaves the playlist stopped (it never shows done with videos missing). Start-up empties the work folder best effort and
-each attempt has its own temporary file, so a child left over from a crash can neither keep the helper from starting nor
-write into a new attempt. Checked with kill -9 crash loops (100 trials each, with and without a Stop between kills).
+each attempt has its own temporary file (`.redline-<job>-<attempt>.mp3.part`), so a child left over from a crash can
+neither keep the helper from starting nor write into a new attempt; a download's earlier attempts' files go before and
+after it runs, and a folder away at start is swept once it is back. Checked with kill -9 crash loops on 0.16.0's final
+helper: 100 trials plain, 200 with a Stop between kills, and 100 with the folders vanishing and coming back, 0
+violations. (An earlier round's 200 clean trials had missed a Stop-then-crash case seen once in 200 by review.)
 
 **State that stays small.** A playlist's waiting videos are a compact list on its record, not job records; finished jobs are
 pruned as they finish; the record is written coalesced (at most twice a second, outside the lock) except for what the

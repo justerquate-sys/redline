@@ -88,8 +88,9 @@ impl Mp3Runner for FakeRunner {
                     if let Step::Gate(gate) = &step {
                         gate.acquire().await.unwrap().forget();
                     }
-                    if !folder.is_dir() {
-                        // As the real download: a folder gone is said for what it is.
+                    if !scribe_engine::mp3::folder_returns(&folder, &cancel).await {
+                        // As the real download: a folder away a moment is waited for, a folder gone is said for what
+                        // it is.
                         return Err(Failure::permanent(if job["playlist"].is_string() {
                             scribe_engine::mp3::PLAYLIST_FOLDER_GONE
                         } else {
@@ -2077,4 +2078,286 @@ async fn the_helper_starts_even_when_a_leftover_child_still_holds_part_of_its_wo
     std::fs::set_permissions(&busy, std::fs::Permissions::from_mode(0o700)).unwrap();
     let engine = opened.expect("the helper refused to start");
     engine.shutdown().await.unwrap();
+}
+
+fn record(id: String, video: &str, status: &str, extra: Value) -> Value {
+    let mut j = json!({"id":id,"video_id":video,"title":video,"status":status,"progress":0,"attempts":1,"retry_at":0,"created_at":"2026-11-15T00:00:00Z","updated_at":"2026-11-15T00:00:00Z"});
+    if let (Some(j), Some(extra)) = (j.as_object_mut(), extra.as_object()) {
+        j.extend(extra.clone());
+    }
+    j
+}
+fn mp3s(dir: &std::path::Path) -> usize {
+    files(dir).iter().filter(|f| f.ends_with(".mp3")).count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finished_download_whose_folder_is_away_at_start_is_not_downloaded_again() {
+    // The downloads finished before the crash, but the record lost it (writes are coalesced); the helper starts again
+    // while the drive is still mounting. Once the folder is back, each looks for its own file first.
+    let temp = tempfile::tempdir().unwrap();
+    let music = temp.path().join("Music");
+    let list = music.join("List");
+    std::fs::create_dir_all(&list).unwrap();
+    let (music, list) = (music.canonicalize().unwrap(), list.canonicalize().unwrap());
+    std::fs::write(
+        music.join("Song sssssssssss.mp3"),
+        tagged("sssssssssss", &job_id(21)),
+    )
+    .unwrap();
+    std::fs::write(
+        list.join("01 - Song v0000000001.mp3"),
+        tagged("v0000000001", &job_id(22)),
+    )
+    .unwrap();
+    // Taken from the waiting list and saved just before the crash; the list on disk still holds it.
+    std::fs::write(
+        list.join("02 - Song v0000000002.mp3"),
+        tagged("v0000000002", &job_id(77)),
+    )
+    .unwrap();
+    let playlist = json!({"id":job_id(1),"list_id":"PLabcdefghij0123","title":"List","status":"running","folder":list,"total":3,"pending":[[2,"v0000000002","T2"],[3,"v0000000003","T3"]],"saved":0,"already":0,"failed":0,"cancelled":0,"skipped":0,"skipped_items":[],"created_at":"2026-11-15T00:00:00Z","updated_at":"2026-11-15T00:00:00Z"});
+    left_on_disk(
+        temp.path(),
+        &music,
+        json!([
+            record(job_id(21), "sssssssssss", "converting", json!({})),
+            record(
+                job_id(22),
+                "v0000000001",
+                "queued",
+                json!({"playlist":job_id(1),"folder":list,"position":1,"total":3,"album":"List"})
+            ),
+        ]),
+        json!([playlist]),
+    );
+    let away = music.with_extension("away");
+    std::fs::rename(&music, &away).unwrap();
+    let runner = Arc::new(FakeRunner::default());
+    let engine = open(temp.path(), runner.clone()).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    std::fs::rename(&away, &music).unwrap();
+    until(&engine, "v0000000003", "saved").await;
+    let p = playlist_until(&engine, &job_id(1), |p| p["status"] == "done").await;
+    until(&engine, "sssssssssss", "saved").await;
+    assert_eq!(
+        runner.runs.lock().as_slice(),
+        ["v0000000003"],
+        "only the video with no file runs"
+    );
+    assert_eq!(
+        (p["saved"].as_u64(), p["left"].as_u64()),
+        (Some(3), Some(0)),
+        "{p}"
+    );
+    assert_eq!(mp3s(&music), 1, "no second copy: {:?}", files(&music));
+    assert_eq!(mp3s(&list), 3, "no second copy: {:?}", files(&list));
+    let saved = engine
+        .request("mp3Saved", json!({"video_id":"v0000000002"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        saved["path"].as_str().unwrap(),
+        list.join("02 - Song v0000000002.mp3").to_string_lossy()
+    );
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_racing_a_finished_download_is_saved_on_disk_at_once_and_found_after_a_crash() {
+    // The Stop is written at once; the download finishing right after it must be too, not half a second later.
+    let temp = tempfile::tempdir().unwrap();
+    let runner = Arc::new(FakeRunner::default());
+    runner.steps.lock().push_back(Step::SaveWhenCancelled);
+    let engine = open(temp.path(), runner.clone()).await;
+    let music = folder(&engine, temp.path()).await;
+    engine
+        .request("mp3Submit", json!({"video_id":"ccccccccccc"}))
+        .await
+        .unwrap();
+    for _ in 0..400 {
+        if !runner.runs.lock().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    engine
+        .request("mp3Cancel", json!({"video_id":"ccccccccccc"}))
+        .await
+        .unwrap();
+    until(&engine, "ccccccccccc", "saved").await;
+    // Well inside the half second a coalesced write waits.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let disk: Value =
+        serde_json::from_slice(&std::fs::read(temp.path().join("data/mp3/jobs.json")).unwrap())
+            .unwrap();
+    let job = disk["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["video_id"] == "ccccccccccc")
+        .unwrap();
+    assert_eq!(job["status"], "saved", "on disk at once: {job}");
+    engine.shutdown().await.unwrap();
+    drop(engine);
+    assert_eq!(mp3s(&music), 1);
+
+    // The crash came before even that write: the record says cancelled (stopped while it ran) and its own file is
+    // there. The start finds it.
+    let temp = tempfile::tempdir().unwrap();
+    let music = temp.path().join("Music");
+    let list = music.join("List");
+    std::fs::create_dir_all(&list).unwrap();
+    let (music, list) = (music.canonicalize().unwrap(), list.canonicalize().unwrap());
+    std::fs::write(
+        list.join("01 - Song v0000000001.mp3"),
+        tagged("v0000000001", &job_id(31)),
+    )
+    .unwrap();
+    left_on_disk(
+        temp.path(),
+        &music,
+        json!([record(
+            job_id(31),
+            "v0000000001",
+            "cancelled",
+            json!({"stopped_running":true,"counted":"cancelled","playlist":job_id(1),"folder":list,"position":1,"total":2,"album":"List"})
+        )]),
+        json!([{"id":job_id(1),"list_id":"PLabcdefghij0123","title":"List","status":"stopped","folder":list,"total":2,"pending":[],"saved":0,"already":0,"failed":0,"cancelled":2,"skipped":0,"skipped_items":[],"created_at":"2026-11-15T00:00:00Z","updated_at":"2026-11-15T00:00:00Z"}]),
+    );
+    let runner = Arc::new(FakeRunner::default());
+    let engine = open(temp.path(), runner.clone()).await;
+    let p = playlist_until(&engine, &job_id(1), |_| true).await;
+    assert_eq!(
+        (
+            p["status"].as_str(),
+            p["saved"].as_u64(),
+            p["cancelled"].as_u64()
+        ),
+        (Some("stopped"), Some(1), Some(1)),
+        "counted as saved, the playlist still stopped: {p}"
+    );
+    let s = engine
+        .request("mp3Statuses", json!({"video_ids":["v0000000001"]}))
+        .await
+        .unwrap();
+    assert_eq!(s["statuses"]["v0000000001"]["status"], "saved", "{s}");
+    assert!(runner.runs.lock().is_empty());
+    engine.shutdown().await.unwrap();
+}
+
+#[test]
+fn temporary_names_carry_their_download_and_nothing_else_is_ours() {
+    use scribe_engine::mp3::{is_temp_name, temp_owner};
+    let (a, b) = (job_id(5), job_id(6));
+    assert_eq!(
+        temp_owner(&format!(".redline-{a}-{b}.mp3.part")),
+        Some(Some(a.as_str()))
+    );
+    assert_eq!(
+        temp_owner(&format!(".redline-{a}.mp3.part")),
+        Some(Some(a.as_str()))
+    );
+    assert_eq!(
+        temp_owner(&format!(".redline-write-check-{a}.mp3.part")),
+        Some(None)
+    );
+    for name in [
+        format!(".redline-{a}-x.mp3.part"),
+        format!(".redline-{a}-{b}.mp3"),
+        format!(".redline-{a}-{b}-{b}.mp3.part"),
+        ".redline-notes.mp3.part".into(),
+        format!("redline-{a}.mp3.part"),
+    ] {
+        assert!(!is_temp_name(&name), "{name}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crash_left_temporary_files_go_once_their_folder_is_back_and_after_a_late_child() {
+    // The folder was away at start, so the start could not remove what the crash left in it.
+    let temp = tempfile::tempdir().unwrap();
+    let music = temp.path().join("Music");
+    std::fs::create_dir_all(&music).unwrap();
+    let music = music.canonicalize().unwrap();
+    let leftovers = [
+        format!(".redline-{}.mp3.part", job_id(41)),
+        format!(".redline-{}-{}.mp3.part", job_id(41), job_id(99)),
+        format!(".redline-{}-{}.mp3.part", job_id(42), job_id(98)),
+    ];
+    let mine = [".redline-notes.mp3.part", "song.mp3.part", "keep.mp3"];
+    for name in leftovers.iter().map(String::as_str).chain(mine) {
+        std::fs::write(music.join(name), b"x").unwrap();
+    }
+    left_on_disk(
+        temp.path(),
+        &music,
+        json!([
+            record(job_id(41), "ddddddddddd", "downloading", json!({})),
+            record(
+                job_id(42),
+                "eeeeeeeeeee",
+                "failed",
+                json!({"error":"Gone."})
+            ),
+        ]),
+        json!([]),
+    );
+    let away = music.with_extension("away");
+    std::fs::rename(&music, &away).unwrap();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let runner = Arc::new(FakeRunner::default());
+    runner.steps.lock().push_back(Step::Gate(gate.clone()));
+    let engine = open(temp.path(), runner.clone()).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    std::fs::rename(&away, &music).unwrap();
+    for _ in 0..2000 {
+        if !runner.runs.lock().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // A child left over from the crash writes this download's temporary file after the sweep.
+    let late = music.join(format!(".redline-{}-{}.mp3.part", job_id(41), job_id(97)));
+    std::fs::write(&late, b"x").unwrap();
+    gate.add_permits(1);
+    until(&engine, "ddddddddddd", "saved").await;
+    let left = files(&music);
+    for name in &leftovers {
+        assert!(!left.contains(name), "{name} left: {left:?}");
+    }
+    assert!(!late.exists(), "{left:?}");
+    for name in mine {
+        assert!(
+            left.iter().any(|f| f == name),
+            "the person's {name} must stay: {left:?}"
+        );
+    }
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_back_for_a_moment_between_two_absences_is_seen() {
+    // Away, back for half a second (between the old checks at 1.75 s and 3.75 s), away again for longer than the rest
+    // of the grace: the moment it was back counts.
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("Share");
+    let away = temp.path().join("Share.away");
+    std::fs::create_dir_all(&away).unwrap();
+    let (f, a) = (folder.clone(), away.clone());
+    let mover = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1900));
+        std::fs::rename(&a, &f).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        std::fs::rename(&f, &a).unwrap();
+    });
+    let started = std::time::Instant::now();
+    let back = scribe_engine::mp3::folder_returns(&folder, &CancellationToken::new()).await;
+    let took = started.elapsed();
+    mover.join().unwrap();
+    assert!(
+        back,
+        "the folder was back for half a second (after {took:?})"
+    );
+    assert!(took < Duration::from_secs(3), "{took:?}");
 }

@@ -693,7 +693,7 @@ async fn run_real(
     // A name of its own for each attempt: a child an earlier helper left running after a crash can never write into
     // this attempt's file.
     let temp_out = folder.join(format!(
-        "{TEMP_PREFIX}{}{TEMP_SUFFIX}",
+        "{TEMP_PREFIX}{id}-{}{TEMP_SUFFIX}",
         uuid::Uuid::new_v4().simple()
     ));
     let result = convert(
@@ -926,19 +926,22 @@ async fn convert(
     }
 }
 
-/// How long a folder may be away (a network share or a drive remounting) before it counts as gone.
-pub const FOLDER_GRACE: [u64; 6] = [250, 500, 1000, 2000, 4000, 4000];
+/// How long a folder must stay away (a network share or a drive remounting) before it counts as gone, and how often
+/// it is looked for meanwhile: every quarter second, so a folder back for a moment between two absences is seen.
+pub const FOLDER_GRACE: Duration = Duration::from_secs(12);
+pub const FOLDER_POLL: Duration = Duration::from_millis(250);
 pub const FOLDER_BACK: &str = "The folder was unavailable for a moment.";
 
-/// True when the folder is there, or comes back within `FOLDER_GRACE` (about 12 s).
+/// True when the folder is there, or comes back within `FOLDER_GRACE`.
 pub async fn folder_returns(folder: &Path, cancel: &CancellationToken) -> bool {
     if folder.is_dir() {
         return true;
     }
-    for pause in FOLDER_GRACE {
+    let until = tokio::time::Instant::now() + FOLDER_GRACE;
+    while tokio::time::Instant::now() < until {
         tokio::select! {
             _ = cancel.cancelled() => return folder.is_dir(),
-            _ = tokio::time::sleep(Duration::from_millis(pause)) => {}
+            _ = tokio::time::sleep(FOLDER_POLL) => {}
         }
         if folder.is_dir() {
             return true;
@@ -1231,6 +1234,8 @@ struct State {
     due: HashMap<String, tokio::time::Instant>,
     /// A playlist's listing on its way: Stop, a closed dialog and shutdown stop its yt-dlp.
     listing: HashMap<String, CancellationToken>,
+    /// Folders that were away when the helper started, so their crash-left temporary files are still to remove.
+    unswept: HashSet<PathBuf>,
     /// Changed since the last write, and the version of the change.
     version: u64,
 }
@@ -1261,25 +1266,43 @@ fn epoch_ms() -> u64 {
 fn valid_folder(path: &str) -> bool {
     !path.is_empty() && Path::new(path).is_absolute()
 }
-/// Exactly Redline's own temporary names: `.redline-<32 hex>.mp3.part` and `.redline-write-check-<32 hex>.mp3.part`.
+/// Exactly Redline's own temporary names: `.redline-<job>-<attempt>.mp3.part` (each attempt of a download its own),
+/// `.redline-<job>.mp3.part` (earlier builds) and `.redline-write-check-<32 hex>.mp3.part`, every id 32 hex.
 pub fn is_temp_name(name: &str) -> bool {
-    let Some(middle) = name
-        .strip_prefix(TEMP_PREFIX)
-        .and_then(|n| n.strip_suffix(TEMP_SUFFIX))
-    else {
-        return false;
-    };
-    let middle = middle.strip_prefix("write-check-").unwrap_or(middle);
-    crate::jobs::valid_id(middle)
+    temp_owner(name).is_some()
 }
-fn remove_temps(folder: &Path) {
+/// Whose temporary file a name is: `Some(Some(job))` for a download's, `Some(None)` for a folder's write check, `None`
+/// for anything that is not exactly one of Redline's names.
+pub fn temp_owner(name: &str) -> Option<Option<&str>> {
+    let middle = name
+        .strip_prefix(TEMP_PREFIX)
+        .and_then(|n| n.strip_suffix(TEMP_SUFFIX))?;
+    if let Some(check) = middle.strip_prefix("write-check-") {
+        return crate::jobs::valid_id(check).then_some(None);
+    }
+    let job = match middle.split_once('-') {
+        Some((job, attempt)) if crate::jobs::valid_id(attempt) => job,
+        Some(_) => return None,
+        None => middle,
+    };
+    crate::jobs::valid_id(job).then_some(Some(job))
+}
+/// Removes Redline's temporary files in `folder` that `drop` picks by their owner.
+fn remove_temps_where(folder: &Path, drop: impl Fn(Option<&str>) -> bool) {
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-        if entry.file_name().to_str().is_some_and(is_temp_name)
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(temp_owner)
+            .is_some_and(&drop)
             && entry.file_type().is_ok_and(|t| t.is_file())
         {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+fn remove_temps(folder: &Path) {
+    remove_temps_where(folder, |_| true);
 }
 fn num(v: &Value, key: &str) -> u64 {
     v[key].as_u64().unwrap_or(0)
@@ -1379,11 +1402,27 @@ impl Mp3 {
         let mut index: HashMap<PathBuf, FolderIndex> = HashMap::new();
         let mut finished = vec![];
         for job in &mut jobs {
-            if !active(text(job, "status")) || text(job, "status") == "folder" {
+            let status = text(job, "status");
+            let unfinished = active(status) && status != "folder";
+            // Stopped while it ran: its download may have finished all the same (a Stop racing the last step).
+            let stopped_running = status == "cancelled" && job["stopped_running"] == true;
+            if !unfinished && !stopped_running {
                 continue;
             }
             let place = PathBuf::from(job["folder"].as_str().unwrap_or(&folder));
-            let own = if place.as_os_str().is_empty() {
+            let away = !place.as_os_str().is_empty() && !place.is_dir();
+            if let Some(o) = job.as_object_mut() {
+                o.remove("recheck");
+                if !away {
+                    o.remove("stopped_running");
+                }
+            }
+            if away && unfinished {
+                // Its folder is away for now (a drive still mounting): its own file is looked for once the folder is
+                // back, before anything is downloaded.
+                job["recheck"] = json!(true);
+            }
+            let own = if place.as_os_str().is_empty() || away {
                 None
             } else {
                 index
@@ -1394,6 +1433,9 @@ impl Mp3 {
                     .cloned()
             };
             if let Some(path) = own {
+                if let Some(o) = job.as_object_mut() {
+                    o.remove("stopped_running");
+                }
                 job["status"] = json!("saved");
                 job["progress"] = json!(100);
                 job["error"] = Value::Null;
@@ -1402,6 +1444,7 @@ impl Mp3 {
                 job["updated_at"] = json!(now());
                 finished.push(text(job, "id").to_owned());
             } else if matches!(text(job, "status"), "downloading" | "converting") {
+                // (A cancelled job with no file of its own stays cancelled.)
                 // Interrupted by a restart: it starts again from the beginning; nothing was charged.
                 job["status"] = json!("queued");
                 job["progress"] = json!(0);
@@ -1430,8 +1473,13 @@ impl Mp3 {
         if !folder.is_empty() {
             folders.insert(PathBuf::from(&folder));
         }
-        for place in &folders {
-            remove_temps(place);
+        let mut unswept = HashSet::new();
+        for place in folders {
+            if place.is_dir() {
+                remove_temps(&place);
+            } else {
+                unswept.insert(place);
+            }
         }
         let mut state = State {
             jobs,
@@ -1440,6 +1488,7 @@ impl Mp3 {
             active: vec![],
             due,
             listing: HashMap::new(),
+            unswept,
             version: 1,
         };
         for id in &finished {
@@ -1456,7 +1505,15 @@ impl Mp3 {
             .filter(|p| text(p, "status") == "running")
         {
             let place = PathBuf::from(text(playlist, "folder"));
-            if !place.is_dir() || playlist["pending"].as_array().is_none_or(|a| a.is_empty()) {
+            if let Some(o) = playlist.as_object_mut() {
+                o.remove("recheck");
+            }
+            if playlist["pending"].as_array().is_none_or(|a| a.is_empty()) {
+                continue;
+            }
+            if !place.is_dir() {
+                // Away for now: the waiting list is checked against the folder once it is back.
+                playlist["recheck"] = json!(true);
                 continue;
             }
             let videos = &index
@@ -1832,12 +1889,16 @@ impl Mp3 {
         }
         let mut state = self.inner.state.lock();
         let stamp = now();
+        let running: HashSet<String> = state.active.iter().map(|(a, _)| a.clone()).collect();
         let mut stopped = vec![];
         for job in state
             .jobs
             .iter_mut()
             .filter(|j| text(j, "video_id") == video && active(text(j, "status")))
         {
+            if running.contains(text(job, "id")) {
+                job["stopped_running"] = json!(true);
+            }
             job["status"] = json!("cancelled");
             job["error"] = Value::Null;
             job["message"] = json!("Cancelled");
@@ -2162,9 +2223,12 @@ impl Mp3 {
         })?;
         let entry = playlist["pending"].as_array_mut()?.remove(0);
         let stamp = now();
-        Some(
-            json!({"id":uuid::Uuid::new_v4().simple().to_string(),"video_id":entry[1],"title":entry[2],"status":"queued","progress":0,"message":"Queued","error":Value::Null,"attempts":0,"created_at":stamp,"updated_at":stamp,"playlist":playlist["id"],"folder":playlist["folder"],"position":entry[0],"total":playlist["total"],"album":playlist["title"]}),
-        )
+        let mut job = json!({"id":uuid::Uuid::new_v4().simple().to_string(),"video_id":entry[1],"title":entry[2],"status":"queued","progress":0,"message":"Queued","error":Value::Null,"attempts":0,"created_at":stamp,"updated_at":stamp,"playlist":playlist["id"],"folder":playlist["folder"],"position":entry[0],"total":playlist["total"],"album":playlist["title"]});
+        if playlist["recheck"] == true {
+            // Its playlist's folder was away at start: this video may be there already.
+            job["recheck"] = json!(true);
+        }
+        Some(job)
     }
 
     async fn run_one(&self, job: Value, cancel: CancellationToken) {
@@ -2182,102 +2246,206 @@ impl Mp3 {
             me.patch(&report_id, patch, lasting);
         });
         let playlist = job["playlist"].as_str().map(str::to_owned);
-        // A playlist's folder moved or deleted meanwhile: nothing is downloaded into nowhere.
-        let result = if playlist.is_some() && !folder_returns(&folder, &cancel).await {
-            Err(Failure::permanent(PLAYLIST_FOLDER_GONE))
+        // The folder must be there (or come back within the grace); then what an earlier helper left in it is looked
+        // at before anything is downloaded.
+        let present = folder_returns(&folder, &cancel).await;
+        let found = if present {
+            let (me, place, job) = (self.clone(), folder.clone(), job.clone());
+            tokio::task::spawn_blocking(move || me.before_run(&place, &job))
+                .await
+                .ok()
+                .flatten()
         } else {
-            self.inner
+            None
+        };
+        let result = if !present {
+            // Moved or deleted meanwhile: nothing is downloaded into nowhere.
+            Err(Failure::permanent(gone_message(&job)))
+        } else if let Some(path) = found {
+            Ok(path)
+        } else {
+            let result = self
+                .inner
                 .runner
                 .run(
                     settings,
                     job,
-                    folder,
+                    folder.clone(),
                     self.inner.work.clone(),
                     report,
                     cancel.clone(),
                 )
-                .await
+                .await;
+            // A temporary file of this download that a child left over from a crash wrote meanwhile goes too.
+            let (place, owner) = (folder.clone(), id.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                remove_temps_where(&place, |o| o == Some(owner.as_str()));
+            })
+            .await;
+            result
         };
-        let mut state = self.inner.state.lock();
-        state.active.retain(|(a, _)| *a != id);
-        let mut gone = None;
-        let closing = self.inner.closing.load(Ordering::SeqCst);
-        let stamp = now();
-        let mut due = None;
-        let mut outcome = None;
-        if let Some(job) = state.jobs.iter_mut().find(|j| text(j, "id") == id) {
-            let attempts = job["attempts"].as_u64().unwrap_or(1) as u32;
-            match result {
-                Ok(path) => {
-                    job["status"] = json!("saved");
-                    job["progress"] = json!(100);
-                    job["error"] = Value::Null;
-                    job["message"] = json!("Saved");
-                    job["path"] = json!(path.to_string_lossy());
-                    outcome = Some("saved");
+        let urgent = {
+            let mut state = self.inner.state.lock();
+            state.active.retain(|(a, _)| *a != id);
+            let mut gone = None;
+            let closing = self.inner.closing.load(Ordering::SeqCst);
+            let stamp = now();
+            let mut due = None;
+            let mut outcome = None;
+            let mut urgent = false;
+            if let Some(job) = state.jobs.iter_mut().find(|j| text(j, "id") == id) {
+                let attempts = job["attempts"].as_u64().unwrap_or(1) as u32;
+                // A Stop that raced this finished download said cancelled on disk: saved goes on disk at once.
+                urgent = result.is_ok() && text(job, "status") == "cancelled";
+                if let Some(o) = job.as_object_mut() {
+                    o.remove("recheck");
+                    o.remove("stopped_running");
                 }
-                // Cancelled meanwhile: counted when it was cancelled.
-                Err(_) if text(job, "status") == "cancelled" => {}
-                Err(_) if closing => {
-                    // Stopped with the helper: the next start runs it again.
-                    job["status"] = json!("queued");
-                    job["progress"] = json!(0);
-                    job["attempts"] = json!(attempts.saturating_sub(1));
-                }
-                Err(failure) if failure.cancelled => {
-                    job["status"] = json!("cancelled");
-                    job["message"] = json!("Cancelled");
-                    outcome = Some("cancelled");
-                }
-                Err(failure) => match backoff(failure.retry, attempts) {
-                    Some(pause) => {
-                        job["status"] = json!("retrying");
-                        job["error"] = json!(failure.message);
-                        job["message"] = json!(format!(
-                            "{} Trying again in {} s.",
-                            failure.message,
-                            pause.as_secs()
-                        ));
-                        job["retry_at"] = json!(epoch_ms() + pause.as_millis() as u64);
-                        job["progress"] = json!(0);
-                        due = Some(tokio::time::Instant::now() + pause);
+                match result {
+                    Ok(path) => {
+                        job["status"] = json!("saved");
+                        job["progress"] = json!(100);
+                        job["error"] = Value::Null;
+                        job["message"] = json!("Saved");
+                        job["path"] = json!(path.to_string_lossy());
+                        outcome = Some("saved");
                     }
-                    None => {
-                        job["status"] = json!("failed");
-                        job["error"] = json!(failure.message);
-                        job["message"] = json!(failure.message);
+                    // Cancelled meanwhile: counted when it was cancelled.
+                    Err(_) if text(job, "status") == "cancelled" => {}
+                    Err(_) if closing => {
+                        // Stopped with the helper: the next start runs it again.
+                        job["status"] = json!("queued");
                         job["progress"] = json!(0);
-                        if failure.message == PLAYLIST_FOLDER_GONE {
-                            gone = playlist.clone();
-                        }
-                        if job["playlist"].is_string() && unavailable(&failure) {
-                            // Nothing to retry: the playlist lists it as skipped, with the reason.
-                            job["dismissed_at"] = json!(stamp);
-                            job["skipped"] = json!(true);
-                            outcome = Some("skipped");
-                        } else {
-                            outcome = Some("failed");
-                        }
+                        job["attempts"] = json!(attempts.saturating_sub(1));
                     }
-                },
+                    Err(failure) if failure.cancelled => {
+                        job["status"] = json!("cancelled");
+                        job["message"] = json!("Cancelled");
+                        outcome = Some("cancelled");
+                    }
+                    Err(failure) => match backoff(failure.retry, attempts) {
+                        Some(pause) => {
+                            job["status"] = json!("retrying");
+                            job["error"] = json!(failure.message);
+                            job["message"] = json!(format!(
+                                "{} Trying again in {} s.",
+                                failure.message,
+                                pause.as_secs()
+                            ));
+                            job["retry_at"] = json!(epoch_ms() + pause.as_millis() as u64);
+                            job["progress"] = json!(0);
+                            due = Some(tokio::time::Instant::now() + pause);
+                        }
+                        None => {
+                            job["status"] = json!("failed");
+                            job["error"] = json!(failure.message);
+                            job["message"] = json!(failure.message);
+                            job["progress"] = json!(0);
+                            if failure.message == PLAYLIST_FOLDER_GONE {
+                                gone = playlist.clone();
+                            }
+                            if job["playlist"].is_string() && unavailable(&failure) {
+                                // Nothing to retry: the playlist lists it as skipped, with the reason.
+                                job["dismissed_at"] = json!(stamp);
+                                job["skipped"] = json!(true);
+                                outcome = Some("skipped");
+                            } else {
+                                outcome = Some("failed");
+                            }
+                        }
+                    },
+                }
+                job["updated_at"] = json!(stamp);
             }
-            job["updated_at"] = json!(stamp);
+            if let Some(outcome) = outcome {
+                Self::finish(&mut state, &id, outcome);
+            }
+            if let Some(playlist) = gone {
+                // Its folder was moved or deleted: the rest of the playlist stops once, with one reason, rather than every
+                // video failing the same way.
+                Self::halt_playlist(&mut state, &playlist, Some(PLAYLIST_FOLDER_GONE));
+            }
+            if let Some(at) = due {
+                state.due.insert(id, at);
+            }
+            Self::prune(&mut state);
+            self.changed(&mut state);
+            urgent
+        };
+        if urgent {
+            let me = self.clone();
+            let _ = tokio::task::spawn_blocking(move || me.write_now()).await;
         }
-        if let Some(outcome) = outcome {
-            Self::finish(&mut state, &id, outcome);
-        }
-        if let Some(playlist) = gone {
-            // Its folder was moved or deleted: the rest of the playlist stops once, with one reason, rather than every
-            // video failing the same way.
-            Self::halt_playlist(&mut state, &playlist, Some(PLAYLIST_FOLDER_GONE));
-        }
-        if let Some(at) = due {
-            state.due.insert(id, at);
-        }
-        Self::prune(&mut state);
-        self.changed(&mut state);
-        drop(state);
         self.inner.wake.notify_one();
+    }
+
+    /// Before a download runs, its folder there: its earlier attempts' temporary files go; a folder that was away at
+    /// start is swept of crash-left temporary files of downloads that will not run again; and a download whose folder
+    /// was away at start looks for what it may already have written (its own file, or for a playlist's video its
+    /// video, since a playlist's waiting list never holds a video already in its folder), its playlist's waiting list
+    /// too. The file found, if any, is this download's result.
+    fn before_run(&self, folder: &Path, job: &Value) -> Option<PathBuf> {
+        let id = text(job, "id");
+        let keep: Option<HashSet<String>> = {
+            let mut state = self.inner.state.lock();
+            state.unswept.remove(folder).then(|| {
+                state
+                    .jobs
+                    .iter()
+                    .filter(|j| active(text(j, "status")))
+                    .map(|j| text(j, "id").to_owned())
+                    .collect()
+            })
+        };
+        remove_temps_where(folder, |owner| match (owner, &keep) {
+            (Some(owner), _) if owner == id => true,
+            (Some(owner), Some(keep)) => !keep.contains(owner),
+            _ => false,
+        });
+        if job["recheck"] != true {
+            return None;
+        }
+        let index = folder_index(folder);
+        let video = text(job, "video_id");
+        let playlist = job["playlist"].as_str();
+        let own = index.jobs.get(id).cloned().or_else(|| {
+            playlist
+                .is_some()
+                .then(|| index.videos.get(video).cloned())
+                .flatten()
+        });
+        if let Some(playlist) = playlist {
+            let mut state = self.inner.state.lock();
+            let stamp = now();
+            let mut found = vec![];
+            if let Some(p) = state
+                .playlists
+                .iter_mut()
+                .find(|p| text(p, "id") == playlist && p["recheck"] == true)
+            {
+                let (total, album, folder_text) =
+                    (p["total"].clone(), p["title"].clone(), p["folder"].clone());
+                if let Some(o) = p.as_object_mut() {
+                    o.remove("recheck");
+                }
+                if let Some(pending) = p["pending"].as_array_mut() {
+                    pending.retain(|entry| {
+                        let Some(path) = index.videos.get(entry[1].as_str().unwrap_or("")) else {
+                            return true;
+                        };
+                        found.push(json!({"id":uuid::Uuid::new_v4().simple().to_string(),"video_id":entry[1],"title":entry[2],"status":"saved","progress":100,"message":"Saved","error":Value::Null,"attempts":1,"path":path.to_string_lossy(),"created_at":stamp,"updated_at":stamp,"playlist":playlist,"folder":folder_text,"position":entry[0],"total":total,"album":album}));
+                        false
+                    });
+                }
+            }
+            for job in found {
+                let id = text(&job, "id").to_owned();
+                state.jobs.push(job);
+                Self::finish(&mut state, &id, "saved");
+            }
+            self.changed(&mut state);
+        }
+        own
     }
 
     /// Every MP3 action runs on the blocking pool: some write the record to disk (with fsync) before they answer.
@@ -2688,12 +2856,16 @@ impl Mp3 {
             }
             playlist["updated_at"] = json!(stamp);
         }
+        let running: HashSet<String> = state.active.iter().map(|(a, _)| a.clone()).collect();
         let mut stopped = vec![];
         for job in state
             .jobs
             .iter_mut()
             .filter(|j| text(j, "playlist") == id && active(text(j, "status")))
         {
+            if running.contains(text(job, "id")) {
+                job["stopped_running"] = json!(true);
+            }
             job["status"] = json!("cancelled");
             job["message"] = json!("Stopped");
             job["updated_at"] = json!(stamp);

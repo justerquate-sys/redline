@@ -42,7 +42,7 @@ and paste a token into Settings → Manual pairing (`HELPER_TOKEN` in `.env`).
 
 `crates/engine/src/mp3.rs`: two downloads at once, in their own queue beside the transcript queue, kept in
 `.data/mp3/jobs.json` (the MP3 folder in `.data/mp3/settings.json`). The file is written under a hidden name
-(`.redline-<job>.mp3.part`) in the MP3 folder, checked with FFprobe (an MP3 stream as long as the video), and only then
+(`.redline-<job>-<attempt>.mp3.part`, each attempt its own) in the MP3 folder, checked with FFprobe (an MP3 stream as long as the video), and only then
 gets its name: the video's title made safe for macOS and Windows, never replacing a file (`Title (2).mp3`). Cancel or a
 failure removes the hidden file; a restart removes any left behind and starts an interrupted download again. Network
 blips, timeouts, HTTP 5xx and googlevideo's 403 are retried after 5 s, 30 s and 2 min, YouTube's bot check after 20 s,
@@ -56,15 +56,19 @@ subfolder for it), `POST /mp3/playlists/<id>/stop|reveal`. Two downloads run at 
 `NN - Title.mp3` with album and track tags; a video already saved in the chosen folder (found by the source address in
 each MP3's own ID3 tag) is not downloaded again. The source address goes into each MP3 as `TXXX:comment` (FFmpeg 7 cannot write
 a `COMM` frame); the "already saved" check reads either. Each MP3 also carries `TXXX:redline_job`, the opaque id of the
-download that wrote it: at start every unfinished download (waiting, downloading or converting) is checked for its own
-file, and only that file counts as proof it finished (an older MP3 of the same video, as in Download again, does not); a
-running playlist's waiting videos already in its folder are recorded as saved, with their file, and not fetched again.
-A folder that is away for a moment (an external drive waking, a sync client) is checked again for about 12 s before
-anything is declared gone; a playlist whose folder is moved or deleted while it runs then stops once, with that reason
+download that wrote it: at start every unfinished download (waiting, downloading or converting), and every one a Stop
+cancelled while it ran, is checked for its own file, and only that file counts as proof it finished (an older MP3 of the
+same video, as in Download again, does not); a running playlist's waiting videos already in its folder are recorded as
+saved, with their file, and not fetched again. When a folder is away at start (a drive still mounting), the same checks
+run once it is back, before anything is downloaded into it, and its crash-left temporary files go then. A download
+saved just after a Stop is written to disk at once.
+A folder that is away for a moment (an external drive waking, a sync client) is looked for every quarter second for
+12 s before anything is declared gone (so a folder back briefly between two absences is seen); a playlist whose folder is moved or deleted while it runs then stops once, with that reason
 (one item in "needs attention"), and a failed write says whether the folder is gone, was away a moment (retried) or is
 full. Retry acts only on a failed download (409 otherwise) and never makes a stopped playlist look running or done. At
 start the private work folder is emptied best effort (a child an earlier helper left running may still hold a file
-there), and every attempt writes its own temporary file. `POST /mp3/jobs/<id>/retry` retries one failed download as it
+there), and every attempt writes its own temporary file; a download's earlier attempts' temporary files go before and
+after it runs (only names exactly `.redline-<32 hex>[-<32 hex>].mp3.part` are ever removed). `POST /mp3/jobs/<id>/retry` retries one failed download as it
 was asked (a playlist's video into its playlist's folder, or says that folder is gone); a single MP3 is always its own
 download into the MP3 folder.
 
