@@ -9,10 +9,14 @@ installed="$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:2' "$HOME/Libra
 if [[ -n "$installed" && -f "$installed/.env" ]]; then
   root="$installed"
 fi
-if [[ -x target/release/scribe-helper ]]; then
-  helper="$PWD/target/release/scribe-helper"
-else
+# Always build: an earlier build left in target/ would otherwise be installed instead of this checkout's helper.
+# (cargo only rebuilds what changed.) A Finder double-click doesn't read the shell profile, so add rustup's folder.
+export PATH="$HOME/.cargo/bin:$PATH"
+if command -v cargo >/dev/null 2>&1; then
   cargo build --locked --release -p scribe-helper
-  helper="$PWD/target/release/scribe-helper"
+elif [[ ! -x target/release/scribe-helper ]]; then
+  echo "Building the helper needs Rust. Install it from https://rustup.rs, then run this again." >&2
+  exit 1
 fi
+helper="$PWD/target/release/scribe-helper"
 exec "$helper" --root "$root" install
