@@ -205,24 +205,13 @@ async fn native_output(
         .map_err(|_| Error::new(502, message))
 }
 
-pub async fn choose_export_directory() -> Result<Option<PathBuf>> {
-    choose_directory("Choose a folder for your transcript documents", None).await
-}
 /// The system's folder dialog with a fixed prompt (never text from a request), opening at `default` when given (the
 /// path goes to the script as an argument, never into its text). None: the person closed it.
+/// Only the installed helper calls it (`api::folder_dialog`): a test helper never opens it, whatever its build.
 pub async fn choose_directory(
     prompt: &'static str,
     default: Option<&Path>,
 ) -> Result<Option<PathBuf>> {
-    // Test builds only (the feature is never in a release): tests answer the dialog, so none ever opens on a desk.
-    #[cfg(feature = "loopback-speech")]
-    if let Ok(answer) = std::env::var("SCRIBE_TEST_FOLDER_DIALOG") {
-        return Ok(match answer.as_str() {
-            "cancel" => None,
-            "default" => default.map(Path::to_path_buf),
-            path => Some(PathBuf::from(path)),
-        });
-    }
     if !cfg!(target_os = "macos") {
         return Err(Error::bad_request(
             "The folder picker currently supports macOS.",

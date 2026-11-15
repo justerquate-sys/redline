@@ -24,7 +24,7 @@ const CONTENT_ACTIONS: &[&str] = &[
     "stopMp3Playlist",
 ];
 /// The MP3 actions: they need only a paired helper (no Azure), and Transcripts' own switch does not hold them.
-pub const MP3_ACTIONS: &[&str] = &["startMp3Playlist", "stopMp3Playlist", "revealMp3Playlist", "startMp3", "cancelMp3", "getMp3Statuses", "revealMp3", "getMp3Jobs", "getMp3Settings", "chooseMp3Folder", "getMp3FolderChoice", "revealMp3Folder", "mp3TurnOff", "mp3TurnOn"];
+pub const MP3_ACTIONS: &[&str] = &["retryMp3", "startMp3Playlist", "stopMp3Playlist", "revealMp3Playlist", "startMp3", "cancelMp3", "getMp3Statuses", "revealMp3", "getMp3Jobs", "getMp3Settings", "chooseMp3Folder", "getMp3FolderChoice", "revealMp3Folder", "mp3TurnOff", "mp3TurnOn"];
 /// Said when the installed helper predates MP3 downloads or removing notices.
 pub const UPDATE_HELPER: &str = "Update the helper: double-click Install Helper.command in Redline’s helper folder.";
 const DENIED: &str = "This request is not allowed.";
@@ -231,7 +231,7 @@ pub fn plan(message: &Value, trusted: bool) -> Result<Option<Value>, String> {
             }
             return Ok(None);
         }
-        "stopMp3Playlist" | "revealMp3Playlist" => {
+        "stopMp3Playlist" | "revealMp3Playlist" | "retryMp3" => {
             message["id"].as_str().filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).ok_or_else(|| "Invalid playlist download.".to_owned())?;
             return Ok(None);
         }
@@ -810,6 +810,9 @@ mod tests {
         assert!(plan(&json!({"action":"startMp3Playlist","listId":"PLabcdefghij0123","title":"x".repeat(301)}), false).is_err());
         assert!(plan(&json!({"action":"stopMp3Playlist","id":"c".repeat(32)}), false).unwrap().is_none());
         assert!(plan(&json!({"action":"stopMp3Playlist","id":"../x"}), false).is_err());
+        assert!(plan(&json!({"action":"retryMp3","id":"c".repeat(32)}), true).unwrap().is_none());
+        assert!(plan(&json!({"action":"retryMp3","id":"../x"}), true).is_err());
+        assert_eq!(plan(&json!({"action":"retryMp3","id":"c".repeat(32)}), false).unwrap_err(), DENIED, "a page retries a video, not a record");
         assert_eq!(plan(&json!({"action":"revealMp3Playlist","id":"c".repeat(32)}), false).unwrap_err(), DENIED, "only the extension's own pages show folders");
         assert!(plan(&json!({"action":"getMp3Statuses","videoIds":[],"listIds":vec!["PLabcdefghij0123";21]}), false).is_err());
         assert!(p(json!({"action":"chooseMp3Folder","path":"/anywhere"}))["body"].is_null());

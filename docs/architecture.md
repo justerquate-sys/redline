@@ -1368,6 +1368,22 @@ address), read by a small Rust reader that skips the cover, so no list of files 
 button counts "12 of 87" live (the worker's `tsm:` message carries `playlists`), the popup has one row per playlist with
 Stop, Folder and remove, and only the tab that asked says how it ended.
 
+**Retry, single and playlist.** A card's or the watch page's MP3 is always a single download into the MP3 folder, even
+for a video whose last try was in a playlist. The popup's Retry on a failed playlist video retries that download as it
+was asked (`/mp3/jobs/<id>/retry`: its playlist's folder, number and tags), and says so plainly when that folder was moved
+or deleted. One folder dialog is open at a time: asking for a single MP3 or the MP3 folder while a playlist's dialog is
+open answers at once with the reason (nothing waits for an answer meant for something else). Stop, a closed dialog and the
+helper stopping end a playlist's listing at once (its yt-dlp process group is stopped).
+
+**State that stays small.** A playlist's waiting videos are a compact list on its record, not job records; finished jobs are
+pruned as they finish; the record is written coalesced (at most twice a second, outside the lock) except for what the
+person did on purpose, written before the answer. The worker's one-second poll reads counts, running downloads and at
+most 200 failures. Measured on a 5,000-video synthetic playlist: `jobs.json` 3,650 KB → 485 KB at most, the poll 1,922 KB →
+1 KB, the slowest status read 1.5 s → 0.4 ms (helper/crates/engine/tests/mp3_scale.rs).
+
+**Folder dialogs never open for a test helper.** Only the helper on the installed port (8765) opens the system's folder
+dialog; any other (a test helper, any build) answers from `SCRIBE_TEST_FOLDER_DIALOG` or refuses (helper/README.md).
+
 **Old helper.** Every MP3 route of a 2.0 helper is a 404: the worker answers with "Update the helper: double-click Install
 Helper.command in Redline’s helper folder.", Settings shows it in the MP3 section, the cards stay quiet.
 

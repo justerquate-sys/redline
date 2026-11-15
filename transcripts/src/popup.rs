@@ -176,9 +176,9 @@ fn listed_issues() -> Vec<Value> {
     with(|p| p.snapshot.as_ref().and_then(|s| s["attention"].as_array()).map(|a| a.iter().filter(|i| !text(i, "id").is_empty() && !matches!(text(i, "kind"), "cancelled" | "removed") && !p.hidden.contains(text(i, "id"))).take(10).cloned().collect()).unwrap_or_default())
 }
 
-fn mp3_act(action: &'static str, video: String) {
+fn mp3_act(action: &'static str, message: Value) {
     spawn_local(async move {
-        match send(action, json!({"videoId":video})).await {
+        match send(action, message).await {
             Ok(_) => {
                 if let Ok(jobs) = send("getMp3Jobs", json!({})).await {
                     with(|p| p.mp3_jobs = Some(jobs));
@@ -1075,7 +1075,7 @@ pub fn on_event(kind: &str, name: &str, arg: &str, value: &str) {
             let ids: Vec<String> = with(|p| p.mp3_jobs.as_ref().and_then(|j| j["jobs"].as_array()).map(|a| a.iter().filter(|j| text(j, "status") == "failed" && j["dismissed"] != true).map(|j| text(j, "id").to_owned()).collect()).unwrap_or_default());
             dismiss(ids, false, "mp3-notice");
         }
-        ("click", "mp3-retry") => mp3_act("startMp3", arg.to_owned()),
+        ("click", "mp3-retry") => mp3_act("retryMp3", json!({"id":arg})),
         ("click", "pl-stop") => {
             let id = arg.to_owned();
             spawn_local(async move {
@@ -1098,7 +1098,7 @@ pub fn on_event(kind: &str, name: &str, arg: &str, value: &str) {
                 }
             });
         }
-        ("click", "mp3-cancel") => mp3_act("cancelMp3", arg.to_owned()),
+        ("click", "mp3-cancel") => mp3_act("cancelMp3", json!({"videoId":arg})),
         ("click", "mp3-folder") => spawn_local(async {
             if let Err(e) = send("revealMp3Folder", json!({})).await {
                 ui::notice("mp3-notice", &e, "error");

@@ -39,6 +39,54 @@ impl EngineApi for Engine {
 struct Picker {
     task: Option<tokio::task::JoinHandle<()>>,
     result: Option<Value>,
+    /// What the open dialog is for: the MP3 folder (None) or a playlist (its id).
+    playlist: Option<String>,
+}
+
+pub type DialogFuture = Pin<Box<dyn Future<Output = Result<Option<std::path::PathBuf>>> + Send>>;
+/// The folder dialog (a fixed prompt, where it opens): the person's folder, or None when they closed it.
+pub type Dialog =
+    Arc<dyn Fn(&'static str, Option<std::path::PathBuf>) -> DialogFuture + Send + Sync>;
+/// The port of the installed helper (its LaunchAgent); a test helper is told to use another one.
+pub const INSTALLED_PORT: u16 = 8765;
+pub const NO_DIALOG: &str = "This helper is a test helper, so it never opens a folder dialog on this computer. Set SCRIBE_TEST_FOLDER_DIALOG to default, cancel or a folder to answer it.";
+pub const DIALOG_BUSY: &str =
+    "A folder dialog for a playlist is open. Choose its folder or close it, then ask again.";
+
+/// The system's folder dialog. Only for the installed helper: `folder_dialog`.
+pub fn native_dialog() -> Dialog {
+    Arc::new(|prompt, default| {
+        Box::pin(async move { crate::native::choose_directory(prompt, default.as_deref()).await })
+    })
+}
+/// A test helper's dialog, in every build: never the system's. `answer` is `default` (where it would open), `cancel`,
+/// a folder, or nothing (it refuses, saying why).
+pub fn test_dialog(answer: Option<String>) -> Dialog {
+    Arc::new(move |_, default| {
+        let answer = answer.clone();
+        Box::pin(async move {
+            match answer.as_deref() {
+                Some("cancel") => Ok(None),
+                Some("default") => Ok(default),
+                Some(path) if !path.is_empty() => Ok(Some(std::path::PathBuf::from(path))),
+                _ => Err(Error::conflict(NO_DIALOG)),
+            }
+        })
+    })
+}
+/// Which dialog a helper serving on `port` gets: the system's only on the installed helper's port and only when no
+/// test answer is set. Anything else (a test helper on its own port, in any build) answers from the environment or
+/// refuses, so a test can never put a dialog on someone's screen.
+pub fn folder_dialog(port: u16, test_answer: Option<String>) -> Dialog {
+    if port == INSTALLED_PORT && test_answer.is_none() {
+        native_dialog()
+    } else {
+        test_dialog(test_answer)
+    }
+}
+/// Whether `folder_dialog` gives the system's dialog (for the tests that prove it does not).
+pub fn opens_system_dialog(port: u16, test_answer: Option<&str>) -> bool {
+    port == INSTALLED_PORT && test_answer.is_none()
 }
 pub struct AppState {
     pub settings: SharedSettings,
@@ -46,17 +94,33 @@ pub struct AppState {
     pub engine: Arc<dyn EngineApi>,
     picker: Mutex<Picker>,
     mp3_picker: Mutex<Picker>,
+    dialog: Dialog,
     connection_test: Mutex<()>,
     native_action: Arc<Mutex<()>>,
     settings_gate: tokio::sync::RwLock<()>,
 }
 impl AppState {
+    /// A helper whose folder dialogs answer from `SCRIBE_TEST_FOLDER_DIALOG` or refuse: never the system's.
     pub fn new(
         settings: SharedSettings,
         library: Arc<Library>,
         engine: Arc<dyn EngineApi>,
     ) -> Arc<Self> {
+        Self::with_dialog(
+            settings,
+            library,
+            engine,
+            test_dialog(std::env::var("SCRIBE_TEST_FOLDER_DIALOG").ok()),
+        )
+    }
+    pub fn with_dialog(
+        settings: SharedSettings,
+        library: Arc<Library>,
+        engine: Arc<dyn EngineApi>,
+        dialog: Dialog,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            dialog,
             settings,
             library,
             engine,
@@ -557,7 +621,13 @@ async fn dispatch(state: Arc<AppState>, request: Request) -> Result<Value> {
             return state.engine.request("dismissAttention", value).await;
         }
         ("GET", "/mp3/settings") => return state.engine.request("mp3Settings", json!({})).await,
-        ("POST", "/mp3/folder/choose") => return start_mp3_picker(state, None).await,
+        ("POST", "/mp3/folder/choose") => {
+            let picked = start_mp3_picker(state, None).await?;
+            if picked["busy"] == true {
+                return Ok(json!({"pending":false,"cancelled":false,"error":DIALOG_BUSY}));
+            }
+            return Ok(picked);
+        }
         ("GET", "/mp3/folder/choose") => {
             let picker = state.mp3_picker.lock().await;
             if picker.task.as_ref().is_some_and(|t| !t.is_finished()) {
@@ -593,7 +663,15 @@ async fn dispatch(state: Arc<AppState>, request: Request) -> Result<Value> {
             if job["needs_folder"] == true {
                 // Asked for before any MP3 folder was chosen: the folder dialog opens now and the download continues
                 // once a folder is chosen (closing the dialog cancels it, with the reason).
-                start_mp3_picker(state, None).await?;
+                let picked = start_mp3_picker(state.clone(), None).await?;
+                if picked["busy"] == true {
+                    // A playlist's dialog is open: this download would wait for an answer that is not for it.
+                    state
+                        .engine
+                        .request("mp3FolderCancelled", json!({"reason":DIALOG_BUSY}))
+                        .await?;
+                    return Err(Error::conflict(DIALOG_BUSY));
+                }
             }
             return Ok(job);
         }
@@ -754,6 +832,11 @@ async fn dispatch(state: Arc<AppState>, request: Request) -> Result<Value> {
             crate::native::reveal_export_file(std::path::Path::new(path)).await?;
             Ok(json!({"revealed":true}))
         }
+        ("POST", ["mp3", "jobs", id, "retry"]) => {
+            attachment_id(id)?;
+            require_tools(&state)?;
+            state.engine.request("mp3Retry", json!({"id":id})).await
+        }
         ("POST", ["mp3", "playlists", id, "stop"]) => {
             attachment_id(id)?;
             state
@@ -879,7 +962,8 @@ async fn start_picker(state: Arc<AppState>) -> Result<Value> {
     picker.result = None;
     let task_state = state.clone();
     picker.task = Some(tokio::spawn(async move {
-        let chosen = crate::native::choose_export_directory().await;
+        let chosen =
+            (task_state.dialog)("Choose a folder for your transcript documents", None).await;
         let mut result = match chosen {
             Ok(Some(path)) => {
                 let library = task_state.library.clone();
@@ -921,18 +1005,19 @@ async fn start_mp3_picker(
 ) -> Result<Value> {
     let mut picker = state.mp3_picker.lock().await;
     if picker.task.as_ref().is_some_and(|t| !t.is_finished()) {
-        return Ok(json!({"pending":true,"busy":playlist.is_some()}));
+        // A second ask for the MP3 folder joins the open MP3-folder dialog; anything else would wait for an answer
+        // meant for something else.
+        let joins = playlist.is_none() && picker.playlist.is_none();
+        return Ok(json!({"pending":true,"busy":!joins}));
     }
     picker.result = None;
+    picker.playlist = playlist.as_ref().map(|(id, _)| id.clone());
     let task_state = state.clone();
     picker.task = Some(tokio::spawn(async move {
         let engine = task_state.engine.clone();
         if let Some((id, default)) = playlist {
-            let chosen = crate::native::choose_directory(
-                "Choose the folder for this playlist's MP3s",
-                default.as_deref(),
-            )
-            .await;
+            let chosen =
+                (task_state.dialog)("Choose the folder for this playlist's MP3s", default).await;
             let input = match chosen {
                 Ok(Some(path)) => json!({"id":id,"path":path.to_string_lossy()}),
                 Ok(None) => json!({"id":id}),
@@ -945,8 +1030,7 @@ async fn start_mp3_picker(
             }
             return;
         }
-        let chosen =
-            crate::native::choose_directory("Choose a folder for your MP3 files", None).await;
+        let chosen = (task_state.dialog)("Choose a folder for your MP3 files", None).await;
         let mut result = match chosen {
             Ok(Some(path)) => {
                 match engine

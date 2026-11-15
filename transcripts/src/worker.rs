@@ -797,6 +797,13 @@ async fn route(message: &Value, sender: &Value, trusted: bool) -> Result<Value, 
             spawn_local(mp3_watch());
             Ok(mp3::playlist_card(&p))
         }
+        "retryMp3" => {
+            // Retry of one listed download as it was asked: a playlist's video into its playlist's folder.
+            let id = message["id"].as_str().unwrap_or("");
+            let job = helper(&format!("/mp3/jobs/{id}/retry"), Options { can_reconnect: false, ..post() }).await.map_err(update_message)?;
+            spawn_local(mp3_watch());
+            Ok(json!({"status":job["status"]}))
+        }
         "stopMp3Playlist" | "revealMp3Playlist" => {
             let id = message["id"].as_str().unwrap_or("");
             let step = if action == "stopMp3Playlist" { "stop" } else { "reveal" };
@@ -995,7 +1002,7 @@ pub async fn on_message(message: &str, sender: &str) -> String {
         });
     }
     // An open library follows what happened elsewhere at once, rather than at its slow idle poll.
-    let changes = refreshes || matches!(message["action"].as_str(), Some("moveJobs" | "createFolder" | "setDefaultFolder" | "revealVideoFile" | "startMp3" | "cancelMp3" | "startMp3Playlist" | "stopMp3Playlist" | "mp3TurnOff" | "mp3TurnOn"));
+    let changes = refreshes || matches!(message["action"].as_str(), Some("moveJobs" | "createFolder" | "setDefaultFolder" | "revealVideoFile" | "startMp3" | "retryMp3" | "cancelMp3" | "startMp3Playlist" | "stopMp3Playlist" | "mp3TurnOff" | "mp3TurnOn"));
     if changes && result.is_ok() {
         host::pages_push();
     }

@@ -82,7 +82,9 @@ pub async fn serve(settings: Settings, port: u16) -> Result<()> {
     let library = Arc::new(Library::open(&settings.data_dir)?);
     let settings = Arc::new(parking_lot::RwLock::new(settings));
     let engine = Arc::new(Engine::open(settings.clone(), library.clone()).await?);
-    let state = crate::api::AppState::new(settings, library, engine.clone());
+    // The system's folder dialog only for the installed helper; a test helper (another port) never opens one.
+    let dialog = crate::api::folder_dialog(port, std::env::var("SCRIBE_TEST_FOLDER_DIALOG").ok());
+    let state = crate::api::AppState::with_dialog(settings, library, engine.clone(), dialog);
     let result = axum::serve(listener, crate::api::router(state.clone()))
         .with_graceful_shutdown(shutdown_signal())
         .await;

@@ -1041,9 +1041,31 @@ async fn a_closed_playlist_dialog_stops_it_and_removes_the_empty_subfolder_and_a
         .as_str()
         .unwrap()
         .to_owned();
-    // Retry: into the playlist's folder, with its number.
+    let failed_job = attention["mp3_attention"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // A single MP3 of the same video is its own download, into the MP3 folder, whatever the playlist did.
     engine
         .request("mp3Submit", json!({"video_id":failed,"again":true}))
+        .await
+        .unwrap();
+    until(&engine, &failed, "saved").await;
+    assert!(
+        files(&music)
+            .iter()
+            .any(|f| f.ends_with(".mp3") && !f.starts_with("0")),
+        "a single MP3, unnumbered, in the MP3 folder: {:?}",
+        files(&music)
+    );
+    let p = playlist_until(&engine, &id, |p| p["status"] == "done").await;
+    assert_eq!(
+        p["failed"], 1,
+        "the playlist's failure is untouched by a single MP3"
+    );
+    // Retry of the playlist's video: into the playlist's folder, with its number.
+    engine
+        .request("mp3Retry", json!({"id":failed_job}))
         .await
         .unwrap();
     let p = playlist_until(&engine, &id, |p| p["status"] == "done" && p["failed"] == 0).await;
@@ -1056,5 +1078,219 @@ async fn a_closed_playlist_dialog_stops_it_and_removes_the_empty_subfolder_and_a
             && &n[2..5] == " - "),
         "{names:?}"
     );
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_single_mp3_never_goes_into_a_playlist_folder_and_a_retry_says_when_that_folder_is_gone()
+{
+    let temp = tempfile::tempdir().unwrap();
+    lister(temp.path(), &listing(4));
+    let runner = Arc::new(FakeRunner::default());
+    runner.steps.lock().extend([Step::Fail(Failure::permanent(
+        "The MP3 could not be written to its folder. Check that the folder exists and has free space.",
+    ))]);
+    let engine = open(temp.path(), runner.clone()).await;
+    // No MP3 folder at all: the playlist goes where it was told.
+    let target = temp.path().join("Moving");
+    std::fs::create_dir_all(&target).unwrap();
+    let r = engine
+        .request(
+            "mp3PlaylistSubmit",
+            json!({"list_id":"PLabcdefghij0123","title":"Moving"}),
+        )
+        .await
+        .unwrap();
+    let id = r["playlist"]["id"].as_str().unwrap().to_owned();
+    engine
+        .request("mp3PlaylistFolder", json!({"id":id,"path":target}))
+        .await
+        .unwrap();
+    let p = playlist_until(&engine, &id, |p| p["status"] == "done").await;
+    assert_eq!(p["failed"], 1, "{p}");
+    let attention = engine.request("queueAttention", json!({})).await.unwrap();
+    let video = attention["mp3_attention"][0]["video_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let job = attention["mp3_attention"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The playlist's folder moves away.
+    std::fs::rename(&target, temp.path().join("Moved")).unwrap();
+    let r = engine
+        .request("mp3Retry", json!({"id":job}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (r.status, r.message.as_str()),
+        (409, scribe_engine::mp3::PLAYLIST_FOLDER_GONE)
+    );
+    // A single MP3 of that video: its own job, waiting for the MP3 folder (none is set), never "folder unavailable".
+    let single = engine
+        .request("mp3Submit", json!({"video_id":video,"again":true}))
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            single["status"].as_str(),
+            single["needs_folder"].as_bool(),
+            single["playlist"].is_null()
+        ),
+        (Some("folder"), Some(true), true),
+        "{single}"
+    );
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_a_closed_dialog_and_shutdown_stop_a_playlist_listing_at_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let pid_file = temp.path().join("pids");
+    // A listing that would take a minute, and says which process it is.
+    let tool = temp.path().join(".venv/bin/yt-dlp");
+    std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
+    std::fs::write(
+        &tool,
+        format!(
+            "#!/bin/sh\necho $$ >> '{}'\nsleep 60\necho '{{}}'\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let engine = open(temp.path(), Arc::new(FakeRunner::default())).await;
+    // Stop.
+    let r = engine
+        .request(
+            "mp3PlaylistSubmit",
+            json!({"list_id":"PLabcdefghij0001","title":"A"}),
+        )
+        .await
+        .unwrap();
+    let pid = listing_started(&pid_file, 1).await;
+    let t = std::time::Instant::now();
+    engine
+        .request("mp3PlaylistStop", json!({"id":r["playlist"]["id"]}))
+        .await
+        .unwrap();
+    process_gone(pid).await;
+    assert!(t.elapsed() < Duration::from_secs(7), "{:?}", t.elapsed());
+    // The folder dialog closed.
+    let r = engine
+        .request(
+            "mp3PlaylistSubmit",
+            json!({"list_id":"PLabcdefghij0002","title":"B"}),
+        )
+        .await
+        .unwrap();
+    let pid = listing_started(&pid_file, 2).await;
+    engine
+        .request("mp3PlaylistFolder", json!({"id":r["playlist"]["id"]}))
+        .await
+        .unwrap();
+    process_gone(pid).await;
+    // Shutdown.
+    engine
+        .request(
+            "mp3PlaylistSubmit",
+            json!({"list_id":"PLabcdefghij0003","title":"C"}),
+        )
+        .await
+        .unwrap();
+    let pid = listing_started(&pid_file, 3).await;
+    let t = std::time::Instant::now();
+    engine.shutdown().await.unwrap();
+    assert!(
+        t.elapsed() < Duration::from_secs(7),
+        "shutdown waited {:?}",
+        t.elapsed()
+    );
+    assert!(!alive(pid), "no yt-dlp left behind");
+}
+fn alive(pid: i32) -> bool {
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+async fn listing_started(file: &std::path::Path, n: usize) -> i32 {
+    for _ in 0..400 {
+        let pids: Vec<i32> = std::fs::read_to_string(file)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect();
+        if pids.len() >= n {
+            return pids[n - 1];
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the listing never started");
+}
+async fn process_gone(pid: i32) {
+    for _ in 0..800 {
+        if !alive(pid) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("yt-dlp {pid} is still running");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn temporary_files_are_removed_from_playlist_folders_too_and_only_ours() {
+    let temp = tempfile::tempdir().unwrap();
+    lister(temp.path(), &listing(4));
+    let runner = Arc::new(FakeRunner::default());
+    runner.steps.lock().extend([Step::Hang, Step::Hang]);
+    let engine = open(temp.path(), runner.clone()).await;
+    let music = folder(&engine, temp.path()).await;
+    let r = engine
+        .request(
+            "mp3PlaylistSubmit",
+            json!({"list_id":"PLabcdefghij0123","title":"Crash"}),
+        )
+        .await
+        .unwrap();
+    let id = r["playlist"]["id"].as_str().unwrap().to_owned();
+    let target = music.join("Crash");
+    engine
+        .request("mp3PlaylistFolder", json!({"id":id,"path":target}))
+        .await
+        .unwrap();
+    playlist_until(&engine, &id, |p| p["status"] == "running").await;
+    engine
+        .request("mp3PlaylistStop", json!({"id":id}))
+        .await
+        .unwrap();
+    // What a crash mid-write leaves: our hidden temporary file, beside someone else's files that look alike.
+    let ours = target.join(format!(".redline-{}.mp3.part", "e".repeat(32)));
+    std::fs::write(&ours, b"half").unwrap();
+    for theirs in [
+        ".redline-notours.mp3.part",
+        "song.mp3.part",
+        ".redline-eeee.mp3",
+    ] {
+        std::fs::write(target.join(theirs), b"keep").unwrap();
+    }
+    engine.shutdown().await.unwrap();
+    let engine = open(temp.path(), Arc::new(FakeRunner::default())).await;
+    assert!(
+        !ours.exists(),
+        "our temporary file in the playlist's folder is removed at start"
+    );
+    for theirs in [
+        ".redline-notours.mp3.part",
+        "song.mp3.part",
+        ".redline-eeee.mp3",
+    ] {
+        assert!(
+            target.join(theirs).exists(),
+            "{theirs} is not ours and stays"
+        );
+    }
     engine.shutdown().await.unwrap();
 }

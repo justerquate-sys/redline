@@ -20,6 +20,8 @@ use tower::ServiceExt;
 
 #[derive(Default)]
 struct MockEngine {
+    /// Answers for some actions (else `{"action":…}`).
+    answers: parking_lot::Mutex<std::collections::HashMap<String, Value>>,
     calls: parking_lot::Mutex<Vec<(String, Value)>>,
     active: AtomicBool,
     block_test: AtomicBool,
@@ -44,6 +46,9 @@ impl EngineApi for MockEngine {
             if action == "submitJob" && self.block_work.load(Ordering::SeqCst) {
                 self.work_started.notify_one();
                 self.work_release.notified().await;
+            }
+            if let Some(answer) = self.answers.lock().get(action) {
+                return Ok(answer.clone());
             }
             Ok(json!({"action":action}))
         })
@@ -797,6 +802,13 @@ async fn mp3_and_dismissal_routes_keep_their_contract_and_health_names_them() {
         ),
         (
             "POST",
+            format!("/mp3/jobs/{}/retry", "a".repeat(32)),
+            None,
+            "mp3Retry",
+            json!({"id":"a".repeat(32)}),
+        ),
+        (
+            "POST",
             "/mp3/status".to_owned(),
             Some(json!({"video_ids":[],"list_ids":["PLabcdefghij0123"]})),
             "mp3Statuses",
@@ -860,4 +872,173 @@ async fn mp3_and_dismissal_routes_keep_their_contract_and_health_names_them() {
     )
     .await;
     assert_eq!(status, 401);
+}
+
+#[test]
+fn only_the_installed_helper_opens_the_system_folder_dialog() {
+    use scribe_helper::api::{INSTALLED_PORT, opens_system_dialog};
+    assert!(opens_system_dialog(INSTALLED_PORT, None));
+    for (port, answer) in [
+        (18765, None),
+        (0, None),
+        (54321, Some("default")),
+        (INSTALLED_PORT, Some("cancel")),
+        (INSTALLED_PORT, Some("")),
+    ] {
+        assert!(!opens_system_dialog(port, answer), "{port} {answer:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_test_helper_refuses_folder_dialogs_and_says_why() {
+    // `AppState::new` is a test helper's: no system dialog, whatever the build.
+    let f = fixture();
+    for path in ["/mp3/folder/choose", "/export-settings/choose-directory"] {
+        assert_eq!(call(&f.state, "POST", path, None).await.1["pending"], true);
+        let mut answer = Value::Null;
+        for _ in 0..100 {
+            answer = call(&f.state, "GET", path, None).await.1;
+            if answer["pending"] == false {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(answer["error"], scribe_helper::api::NO_DIALOG, "{path}");
+    }
+}
+
+/// A folder dialog that stays open until the test answers it, and counts how often it was opened.
+fn held_dialog() -> (
+    scribe_helper::api::Dialog,
+    Arc<tokio::sync::Notify>,
+    Arc<parking_lot::Mutex<Vec<&'static str>>>,
+) {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let opened = Arc::new(parking_lot::Mutex::new(vec![]));
+    let (r, o) = (release.clone(), opened.clone());
+    let dialog: scribe_helper::api::Dialog = Arc::new(move |prompt, default| {
+        o.lock().push(prompt);
+        let r = r.clone();
+        Box::pin(async move {
+            r.notified().await;
+            Ok(default)
+        })
+    });
+    (dialog, release, opened)
+}
+
+#[tokio::test]
+async fn a_single_mp3_asked_while_a_playlist_dialog_is_open_says_so_instead_of_waiting_forever() {
+    let f = fixture();
+    let (dialog, release, opened) = held_dialog();
+    let state = AppState::with_dialog(
+        f.state.settings.clone(),
+        f.state.library.clone(),
+        f.engine.clone(),
+        dialog,
+    );
+    f.engine.answers.lock().insert("mp3PlaylistSubmit".into(), json!({"playlist":{"id":"a".repeat(32),"status":"listing"},"needs_folder":true,"default_folder":"/tmp/Music/Road trip"}));
+    f.engine.answers.lock().insert(
+        "mp3Submit".into(),
+        json!({"id":"b".repeat(32),"status":"folder","needs_folder":true}),
+    );
+    let (status, playlist) = call(
+        &state,
+        "POST",
+        "/mp3/playlists",
+        Some(json!({"list_id":"PLabcdefghij0123","title":"Road trip"})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(
+        playlist.get("default_folder").is_none() && !playlist.to_string().contains("/tmp"),
+        "no path to the extension"
+    );
+    for _ in 0..100 {
+        if !opened.lock().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(opened.lock().len(), 1, "the playlist's dialog is open");
+    // While it stays open, a single MP3 that needs the MP3 folder: a clear answer at once, and its job is cancelled
+    // with that reason, rather than waiting for a dialog that will never answer for it.
+    let (status, answer) = call(
+        &state,
+        "POST",
+        "/mp3/jobs",
+        Some(json!({"video_id":"abcdefghijk"})),
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(answer["detail"], scribe_helper::api::DIALOG_BUSY);
+    let calls = f.engine.calls.lock().clone();
+    assert!(
+        calls
+            .iter()
+            .any(|(a, v)| a == "mp3FolderCancelled"
+                && v["reason"] == scribe_helper::api::DIALOG_BUSY),
+        "{calls:?}"
+    );
+    assert_eq!(opened.lock().len(), 1, "no second dialog");
+    // Settings' Choose MP3 folder meanwhile: told the same, not left polling.
+    let (_, choose) = call(&state, "POST", "/mp3/folder/choose", None).await;
+    assert_eq!(
+        (choose["pending"].as_bool(), choose["error"].as_str()),
+        (Some(false), Some(scribe_helper::api::DIALOG_BUSY))
+    );
+    // The playlist's dialog answers: its folder goes to the playlist.
+    release.notify_one();
+    for _ in 0..100 {
+        if f.engine
+            .calls
+            .lock()
+            .iter()
+            .any(|(a, _)| a == "mp3PlaylistFolder")
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let calls = f.engine.calls.lock().clone();
+    let folder = calls
+        .iter()
+        .find(|(a, _)| a == "mp3PlaylistFolder")
+        .map(|(_, v)| v.clone())
+        .unwrap();
+    assert_eq!(
+        folder,
+        json!({"id":"a".repeat(32),"path":"/tmp/Music/Road trip"})
+    );
+    // With it closed, a single MP3 opens the MP3-folder dialog, and a second one joins it rather than being refused.
+    let (status, _) = call(
+        &state,
+        "POST",
+        "/mp3/jobs",
+        Some(json!({"video_id":"abcdefghijk"})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, _) = call(
+        &state,
+        "POST",
+        "/mp3/jobs",
+        Some(json!({"video_id":"bbbbbbbbbbb"})),
+    )
+    .await;
+    assert_eq!(status, 200, "joins the open MP3-folder dialog");
+    for _ in 0..100 {
+        if opened.lock().len() == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        opened.lock().as_slice(),
+        [
+            "Choose the folder for this playlist's MP3s",
+            "Choose a folder for your MP3 files"
+        ]
+    );
+    release.notify_one();
 }

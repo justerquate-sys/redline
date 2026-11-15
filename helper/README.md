@@ -40,7 +40,7 @@ and paste a token into Settings → Manual pairing (`HELPER_TOKEN` in `.env`).
 
 ## MP3 downloads
 
-`crates/engine/src/mp3.rs`: one download at a time, in its own queue beside the transcript queue, kept in
+`crates/engine/src/mp3.rs`: two downloads at once, in their own queue beside the transcript queue, kept in
 `.data/mp3/jobs.json` (the MP3 folder in `.data/mp3/settings.json`). The file is written under a hidden name
 (`.redline-<job>.mp3.part`) in the MP3 folder, checked with FFprobe (an MP3 stream as long as the video), and only then
 gets its name: the video's title made safe for macOS and Windows, never replacing a file (`Title (2).mp3`). Cancel or a
@@ -54,8 +54,15 @@ download waits for it, closing the dialog cancels it), `POST /mp3/status` (`{vid
 (`{list_id, title?}`: lists the playlist with yt-dlp's flat listing and opens the folder dialog at the MP3 folder's new
 subfolder for it), `POST /mp3/playlists/<id>/stop|reveal`. Two downloads run at once. A playlist's MP3s are named
 `NN - Title.mp3` with album and track tags; a video already saved in the chosen folder (found by the source address in
-each MP3's own ID3 tag) is not downloaded again. Test builds (`loopback-speech`) answer the folder dialog from
-`SCRIBE_TEST_FOLDER_DIALOG` (`default`, `cancel` or a path), so tests never open one.
+each MP3's own ID3 tag) is not downloaded again. The source address goes into each MP3 as `TXXX:comment` (FFmpeg 7 cannot write
+a `COMM` frame); the "already saved" check reads either. `POST /mp3/jobs/<id>/retry` retries one failed download as it
+was asked (a playlist's video into its playlist's folder, or says that folder is gone); a single MP3 is always its own
+download into the MP3 folder.
+
+**Folder dialogs never open for a test helper.** Only a helper serving on the installed port 8765 opens the system's
+folder dialog. Any other helper, in any build (a test helper must use another port: see Develop), answers from
+`SCRIBE_TEST_FOLDER_DIALOG` (`default`: where it would open, `cancel`, or a folder) and otherwise refuses with a
+message; `AppState::new` (the in-process tests) is the same.
 `POST /queue/attention/dismiss` (`{ids}` or `{all:true}`) removes items from "needs attention" for good
 (`.data/attention-dismissed.json`); nothing is deleted, and a new attempt shows again. `/health` lists
 `capabilities` (`mp3`, `attention_dismiss`): the extension asks for an update when they are missing. 2.1.0 adds them.

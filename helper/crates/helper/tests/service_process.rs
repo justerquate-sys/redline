@@ -67,6 +67,7 @@ async fn real_binary_serves_an_isolated_loopback_api_and_shuts_down_cleanly() {
         .env_remove("DATA_DIR")
         .env_remove("AZURE_SPEECH_KEY")
         .env_remove("AZURE_SPEECH_ENDPOINT")
+        .env_remove("SCRIBE_TEST_FOLDER_DIALOG")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -133,6 +134,41 @@ async fn real_binary_serves_an_isolated_loopback_api_and_shuts_down_cleanly() {
         .await
         .unwrap();
     assert_eq!(denied.status(), 403);
+    // A helper on any port but the installed one never opens the system's folder dialog, whatever its build: it says
+    // why instead (this binary is built without the test feature, as the one that once opened a real dialog was).
+    for path in ["/mp3/folder/choose", "/export-settings/choose-directory"] {
+        let started: Value = client
+            .post(format!("{base}{path}"))
+            .bearer_auth("isolated-synthetic-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(started["pending"], true, "{path}");
+        let mut answer = Value::Null;
+        for _ in 0..100 {
+            answer = client
+                .get(format!("{base}{path}"))
+                .bearer_auth("isolated-synthetic-token")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if answer["pending"] == false {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            answer["error"],
+            scribe_helper::api::NO_DIALOG,
+            "{path}: {answer}"
+        );
+    }
     #[cfg(unix)]
     unsafe {
         libc::kill(child.id().unwrap() as i32, libc::SIGTERM);

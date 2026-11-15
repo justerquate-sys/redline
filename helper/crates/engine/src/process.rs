@@ -418,6 +418,8 @@ where
 /// What a process said: its exit (None when it was stopped), every stdout line the caller kept, and the end of stderr.
 pub struct Lines {
     pub success: bool,
+    /// The exit code (None: stopped by a signal or by us).
+    pub code: Option<i32>,
     pub stdout: Vec<String>,
     pub stderr: Vec<u8>,
 }
@@ -493,6 +495,7 @@ pub async fn run_lines<F: FnMut(&str) -> bool>(
     let status = status?;
     Ok(Lines {
         success: status.is_some_and(|s| s.success()),
+        code: status.and_then(|s| s.code()),
         stdout: kept,
         stderr,
     })

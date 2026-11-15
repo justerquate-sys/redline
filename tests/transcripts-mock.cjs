@@ -204,6 +204,16 @@ async function start(token) {
       }
       return J({ statuses: out, playlists });
     }
+    if (seg[0] === 'mp3' && seg[1] === 'jobs' && seg[3] === 'retry' && m === 'POST') {
+      // As the real helper: the same download again (a playlist's video into its playlist's folder).
+      const old = state.mp3.jobs.find(j => j.id === seg[2]);
+      if (!old) return J({ detail: 'This download is no longer in the list.' }, 404);
+      old.dismissed = true;
+      const j = { ...old, id: 'd' + String(++state.mp3.seq).padStart(31, '0'), status: 'queued', error: null, dismissed: false, created_at: new Date().toISOString() };
+      state.mp3.jobs.unshift(j);
+      state.mp3.retried = [...(state.mp3.retried || []), seg[2]];
+      return J(mp3Public(j));
+    }
     if (seg[0] === 'mp3' && seg[1] === 'videos' && seg[3] === 'cancel') {
       for (const j of state.mp3.jobs) if (j.video_id === seg[2] && MP3_ACTIVE.has(j.status)) j.status = 'cancelled';
       const j = state.mp3.jobs.find(x => x.video_id === seg[2]);

@@ -162,7 +162,7 @@ pub fn rows(jobs: &Value, max: usize) -> (String, usize, usize) {
             d = esc(&detail),
             state = if failed { " data-s=\"er\"" } else { "" },
             actions = if failed {
-                format!("<button type=\"button\" class=\"ptr-link\" data-tx=\"mp3-retry\" data-arg=\"{video}\" aria-label=\"Retry the MP3 of {t}\">Retry</button><button type=\"button\" class=\"ptr-x\" data-tx=\"mp3-dismiss\" data-arg=\"{id}\" aria-label=\"Remove {t} from this list\" title=\"Remove from this list\">{x}</button>", t = esc(title), x = crate::html::icon(crate::html::I_CLOSE))
+                format!("<button type=\"button\" class=\"ptr-link\" data-tx=\"mp3-retry\" data-arg=\"{id}\" aria-label=\"Retry the MP3 of {t}\">Retry</button><button type=\"button\" class=\"ptr-x\" data-tx=\"mp3-dismiss\" data-arg=\"{id}\" aria-label=\"Remove {t} from this list\" title=\"Remove from this list\">{x}</button>", t = esc(title), x = crate::html::icon(crate::html::I_CLOSE))
             } else {
                 format!("<button type=\"button\" class=\"ptr-link\" data-tx=\"mp3-cancel\" data-arg=\"{video}\" aria-label=\"Cancel the MP3 of {t}\">Cancel</button>", t = esc(title))
             },
@@ -199,7 +199,7 @@ mod tests {
         assert_eq!((running, failed), (1, 1));
         assert!(h.contains("&lt;b&gt;Song") && !h.contains("<b>Song"));
         assert!(h.contains("Downloading 30%") && h.contains("This video is private."));
-        assert!(h.contains("data-tx=\"mp3-dismiss\" data-arg=\"b\"") && h.contains("data-tx=\"mp3-retry\" data-arg=\"bbbbbbbbbbb\""));
+        assert!(h.contains("data-tx=\"mp3-dismiss\" data-arg=\"b\"") && h.contains("data-tx=\"mp3-retry\" data-arg=\"b\""));
         assert!(!h.contains("Removed") && !h.contains("Older try") && !h.contains("Done"));
         assert!(h.find("Song").unwrap() < h.find("Gone").unwrap());
     }

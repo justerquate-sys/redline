@@ -1813,6 +1813,7 @@ async function steps({ step, ctx, sw, mock, incidents, HOME, CT_SKY }) {
     await waitFor(() => mock.state.mp3.jobs.find(j => j.video_id === 'ggggggggg01').dismissed, 'kept by the helper');
     await p.locator('#mp3-rows [data-tx="mp3-retry"]').click();
     await waitFor(() => mock.state.mp3.jobs.some(j => j.video_id === 'ggggggggg02' && j.status === 'queued'), 'Retry asks again');
+    assert.deepEqual(mock.state.mp3.retried, ['d'.repeat(31) + '2'], 'Retry names that download, so a playlist\'s video goes back to its playlist');
     await p.close();
     // An older helper: removing says plainly to update it, and the item stays.
     mock.state.mp3Capable = false;
