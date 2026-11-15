@@ -681,7 +681,7 @@ async fn run_real(
     if !crate::jobs::valid_video(&video) || !crate::jobs::valid_id(&id) {
         return Err(Failure::permanent("The download record is invalid."));
     }
-    if !folder.is_dir() {
+    if !folder_returns(folder, cancel).await {
         return Err(Failure::permanent(gone_message(job)));
     }
     std::fs::create_dir_all(work_root)
@@ -690,7 +690,12 @@ async fn run_real(
         .prefix(&format!("mp3-{id}-"))
         .tempdir_in(work_root)
         .map_err(|_| Failure::transient("The helper's working folder is unavailable."))?;
-    let temp_out = folder.join(format!("{TEMP_PREFIX}{id}{TEMP_SUFFIX}"));
+    // A name of its own for each attempt: a child an earlier helper left running after a crash can never write into
+    // this attempt's file.
+    let temp_out = folder.join(format!(
+        "{TEMP_PREFIX}{}{TEMP_SUFFIX}",
+        uuid::Uuid::new_v4().simple()
+    ));
     let result = convert(
         settings,
         job,
@@ -874,7 +879,7 @@ async fn convert(
     if cancel.is_cancelled() {
         return Err(Failure::cancel());
     }
-    if !folder.is_dir() {
+    if !folder_returns(folder, cancel).await {
         return Err(Failure::permanent(gone_message(job)));
     }
     let mut tagged = false;
@@ -904,23 +909,60 @@ async fn convert(
         }
     }
     if !tagged {
-        return Err(if folder.is_dir() {
-            Failure::transient(FOLDER_FULL)
-        } else {
-            Failure::permanent(gone_message(job))
-        });
+        return Err(write_failure(folder, job, cancel, Failure::transient(FOLDER_FULL)).await);
     }
     let final_probe = probe(settings, temp_out, work, cancel).await?;
     verify(&final_probe, duration)?;
     if cancel.is_cancelled() {
         return Err(Failure::cancel());
     }
-    publish(
+    match publish(
         temp_out,
         folder,
         &playlist_stem(job, &file_stem(&title, video)),
-    )
-    .map_err(|_| Failure::permanent(FOLDER_FULL))
+    ) {
+        Ok(path) => Ok(path),
+        Err(_) => Err(write_failure(folder, job, cancel, Failure::permanent(FOLDER_FULL)).await),
+    }
+}
+
+/// How long a folder may be away (a network share or a drive remounting) before it counts as gone.
+pub const FOLDER_GRACE: [u64; 6] = [250, 500, 1000, 2000, 4000, 4000];
+pub const FOLDER_BACK: &str = "The folder was unavailable for a moment.";
+
+/// True when the folder is there, or comes back within `FOLDER_GRACE` (about 12 s).
+pub async fn folder_returns(folder: &Path, cancel: &CancellationToken) -> bool {
+    if folder.is_dir() {
+        return true;
+    }
+    for pause in FOLDER_GRACE {
+        tokio::select! {
+            _ = cancel.cancelled() => return folder.is_dir(),
+            _ = tokio::time::sleep(Duration::from_millis(pause)) => {}
+        }
+        if folder.is_dir() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Why writing into the folder failed: it is gone (after the grace), it was away a moment (try again), or it is there
+/// and refused the file (`present`: full, read-only).
+pub async fn write_failure(
+    folder: &Path,
+    job: &Value,
+    cancel: &CancellationToken,
+    present: Failure,
+) -> Failure {
+    if folder.is_dir() {
+        return present;
+    }
+    if folder_returns(folder, cancel).await {
+        Failure::transient(FOLDER_BACK)
+    } else {
+        Failure::permanent(gone_message(job))
+    }
 }
 
 // ---------------------------------------------------------------- playlists, pure parts
@@ -1113,6 +1155,33 @@ fn read_marks(path: &Path, marks: &mut Marks) -> Option<()> {
     Some(())
 }
 
+/// The MP3s in a folder by their marks: the download that wrote each, and the video each came from.
+#[derive(Default)]
+pub struct FolderIndex {
+    pub jobs: HashMap<String, PathBuf>,
+    pub videos: HashMap<String, PathBuf>,
+}
+pub fn folder_index(folder: &Path) -> FolderIndex {
+    let mut index = FolderIndex::default();
+    for path in std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp3")))
+    {
+        let marks = mp3_marks(&path);
+        if let Some(job) = marks.job {
+            index.jobs.insert(job, path.clone());
+        }
+        if let Some(video) = marks.video {
+            index.videos.insert(video, path);
+        }
+    }
+    index
+}
+
 /// The file in `folder` that download `job` wrote (its own mark), if it is there.
 pub fn file_of_job(folder: &Path, job: &str) -> Option<PathBuf> {
     std::fs::read_dir(folder)
@@ -1303,34 +1372,45 @@ impl Mp3 {
                 clock + Duration::from_millis(at.saturating_sub(wall)),
             );
         }
-        // Writes are coalesced, so a download may have finished just before the helper stopped without its record
-        // saying so. Only a file this very download wrote (its own mark) is proof; an older MP3 of the same video (a
-        // "Download again") is not, and the download runs again.
+        // Writes are coalesced, so a download may have finished (or even run again and finished) since its record was
+        // last written, whatever that record says: queued, running, waiting to retry, a retry, a plain request. Only a
+        // file this very download wrote (its own mark) is proof; an older MP3 of the same video (a "Download again") is
+        // not. Each folder is read once.
+        let mut index: HashMap<PathBuf, FolderIndex> = HashMap::new();
         let mut finished = vec![];
         for job in &mut jobs {
-            if matches!(text(job, "status"), "downloading" | "converting") {
-                let place = PathBuf::from(job["folder"].as_str().unwrap_or(&folder));
-                let saved = if place.as_os_str().is_empty() {
-                    None
-                } else {
-                    file_of_job(&place, text(job, "id"))
-                };
-                if let Some(path) = saved {
-                    job["status"] = json!("saved");
-                    job["progress"] = json!(100);
-                    job["path"] = json!(path.to_string_lossy());
-                    job["message"] = json!("Saved");
-                    finished.push(text(job, "id").to_owned());
-                } else {
-                    // Interrupted by a restart: it starts again from the beginning; nothing was charged.
-                    job["status"] = json!("queued");
-                    job["progress"] = json!(0);
-                    job["attempts"] =
-                        json!(job["attempts"].as_u64().unwrap_or(1).saturating_sub(1));
-                    job["message"] = json!("Starting again after the helper restarted");
-                }
+            if !active(text(job, "status")) || text(job, "status") == "folder" {
+                continue;
+            }
+            let place = PathBuf::from(job["folder"].as_str().unwrap_or(&folder));
+            let own = if place.as_os_str().is_empty() {
+                None
+            } else {
+                index
+                    .entry(place.clone())
+                    .or_insert_with(|| folder_index(&place))
+                    .jobs
+                    .get(text(job, "id"))
+                    .cloned()
+            };
+            if let Some(path) = own {
+                job["status"] = json!("saved");
+                job["progress"] = json!(100);
+                job["error"] = Value::Null;
+                job["path"] = json!(path.to_string_lossy());
+                job["message"] = json!("Saved");
+                job["updated_at"] = json!(now());
+                finished.push(text(job, "id").to_owned());
+            } else if matches!(text(job, "status"), "downloading" | "converting") {
+                // Interrupted by a restart: it starts again from the beginning; nothing was charged.
+                job["status"] = json!("queued");
+                job["progress"] = json!(0);
+                job["attempts"] = json!(job["attempts"].as_u64().unwrap_or(1).saturating_sub(1));
+                job["message"] = json!("Starting again after the helper restarted");
                 job["updated_at"] = json!(now());
             }
+        }
+        for job in &mut jobs {
             if text(job, "status") == "folder" {
                 if folder.is_empty() {
                     // The folder dialog closed with the helper: nothing will answer it now.
@@ -1366,7 +1446,10 @@ impl Mp3 {
             Self::finish(&mut state, id, "saved");
         }
         // A running playlist's video taken from its waiting list and saved just before the helper stopped may still be
-        // in the list on disk with no job record: its file in the playlist's folder (by its tag) is the proof.
+        // in the list on disk with no job record: its file in the playlist's folder (by its tag) is the proof. (The list
+        // never holds a video that was already there when it was made.) It gets a proper saved record, with its file.
+        let stamp = now();
+        let mut found = vec![];
         for playlist in state
             .playlists
             .iter_mut()
@@ -1376,14 +1459,31 @@ impl Mp3 {
             if !place.is_dir() || playlist["pending"].as_array().is_none_or(|a| a.is_empty()) {
                 continue;
             }
-            let saved = saved_in(&place);
+            let videos = &index
+                .entry(place.clone())
+                .or_insert_with(|| folder_index(&place))
+                .videos;
+            let (id, total, album, folder_text) = (
+                playlist["id"].clone(),
+                playlist["total"].clone(),
+                playlist["title"].clone(),
+                playlist["folder"].clone(),
+            );
             let Some(pending) = playlist["pending"].as_array_mut() else {
                 continue;
             };
-            let before = pending.len();
-            pending.retain(|entry| !saved.contains(entry[1].as_str().unwrap_or("")));
-            let found = (before - pending.len()) as i64;
-            bump(playlist, "saved", found);
+            pending.retain(|entry| {
+                let Some(path) = videos.get(entry[1].as_str().unwrap_or("")) else {
+                    return true;
+                };
+                found.push(json!({"id":uuid::Uuid::new_v4().simple().to_string(),"video_id":entry[1],"title":entry[2],"status":"saved","progress":100,"message":"Saved","error":Value::Null,"attempts":1,"path":path.to_string_lossy(),"created_at":stamp,"updated_at":stamp,"playlist":id,"folder":folder_text,"position":entry[0],"total":total,"album":album}));
+                false
+            });
+        }
+        for job in found {
+            let id = text(&job, "id").to_owned();
+            state.jobs.push(job);
+            Self::finish(&mut state, &id, "saved");
         }
         let ids: Vec<String> = state
             .playlists
@@ -1712,8 +1812,11 @@ impl Mp3 {
             .iter_mut()
             .find(|p| text(p, "id") == playlist)
         {
-            p["status"] = json!("running");
-            p["error"] = Value::Null;
+            // A finished playlist runs again for this video; a stopped one stays stopped with its reason (its
+            // cancelled videos do not come back by themselves, so it never shows as done with videos missing).
+            if text(p, "status") == "done" {
+                p["status"] = json!("running");
+            }
             p["updated_at"] = json!(stamp);
         }
         state.jobs.push(next.clone());
@@ -2080,7 +2183,7 @@ impl Mp3 {
         });
         let playlist = job["playlist"].as_str().map(str::to_owned);
         // A playlist's folder moved or deleted meanwhile: nothing is downloaded into nowhere.
-        let result = if playlist.is_some() && !folder.is_dir() {
+        let result = if playlist.is_some() && !folder_returns(&folder, &cancel).await {
             Err(Failure::permanent(PLAYLIST_FOLDER_GONE))
         } else {
             self.inner
@@ -2571,6 +2674,20 @@ impl Mp3 {
             token.cancel();
         }
         let stamp = now();
+        // The playlist is stopped first: cancelling its last running video must never let it settle as done.
+        if let Some(playlist) = state.playlists.iter_mut().find(|p| text(p, "id") == id) {
+            let waiting = playlist["pending"].as_array().map_or(0, Vec::len) as i64;
+            playlist["pending"] = json!([]);
+            bump(playlist, "cancelled", waiting);
+            if let Some(o) = playlist.as_object_mut() {
+                o.remove("entries");
+            }
+            if playlist_active(text(playlist, "status")) {
+                playlist["status"] = json!("stopped");
+                playlist["error"] = reason.map_or(Value::Null, |r| json!(r));
+            }
+            playlist["updated_at"] = json!(stamp);
+        }
         let mut stopped = vec![];
         for job in state
             .jobs
@@ -2590,20 +2707,6 @@ impl Mp3 {
         for job in &stopped {
             Self::finish(state, job, "cancelled");
         }
-        let Some(playlist) = state.playlists.iter_mut().find(|p| text(p, "id") == id) else {
-            return;
-        };
-        let waiting = playlist["pending"].as_array().map_or(0, Vec::len) as i64;
-        playlist["pending"] = json!([]);
-        bump(playlist, "cancelled", waiting);
-        if let Some(o) = playlist.as_object_mut() {
-            o.remove("entries");
-        }
-        if playlist_active(text(playlist, "status")) {
-            playlist["status"] = json!("stopped");
-            playlist["error"] = reason.map_or(Value::Null, |r| json!(r));
-        }
-        playlist["updated_at"] = json!(stamp);
     }
 
     /// A running playlist with nothing waiting and nothing running is done.

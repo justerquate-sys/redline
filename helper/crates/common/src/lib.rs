@@ -53,6 +53,31 @@ impl From<serde_json::Error> for Error {
         Self::bad_request("The saved JSON document could not be read.")
     }
 }
+/// Empties the helper's private work folder at start, best effort: after a crash a child process (yt-dlp, FFmpeg)
+/// may still be finishing a write in it, so each entry is tried a few times and one that will not go is left for the
+/// next start rather than keeping the helper from starting. The folder itself must be a real folder.
+pub fn clear_work(work: &Path) -> Result<()> {
+    for item in std::fs::read_dir(work)? {
+        let Ok(item) = item else { continue };
+        let path = item.path();
+        let is_dir = item.file_type().is_ok_and(|t| t.is_dir());
+        for attempt in 0..5 {
+            let removed = if is_dir {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            match removed {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) if attempt < 4 => std::thread::sleep(std::time::Duration::from_millis(100)),
+                Err(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }

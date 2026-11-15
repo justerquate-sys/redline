@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 #![cfg(unix)]
-use scribe_common::{atomic_json, atomic_write, read_json, read_json_optional};
+use scribe_common::{atomic_json, atomic_write, clear_work, read_json, read_json_optional};
 use serde_json::json;
 use std::{
     fs,
@@ -194,4 +194,25 @@ fn transient_inputs_are_complete_private_and_never_overwrite_existing_files() {
         );
         assert!(!temporary.path().join("never.json").exists());
     }
+}
+
+#[test]
+fn clearing_the_work_folder_skips_what_a_leftover_child_still_holds() {
+    // After a crash a child of the old helper can still be writing in the work folder; the helper must start anyway.
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path().join("work");
+    fs::create_dir_all(work.join("busy")).unwrap();
+    fs::write(work.join("busy/part.webm"), b"x").unwrap();
+    fs::set_permissions(work.join("busy"), fs::Permissions::from_mode(0o500)).unwrap();
+    fs::create_dir_all(work.join("old")).unwrap();
+    fs::write(work.join("old/a.mp3"), b"x").unwrap();
+    fs::write(work.join("loose.tmp"), b"x").unwrap();
+    let cleared = clear_work(&work);
+    fs::set_permissions(work.join("busy"), fs::Permissions::from_mode(0o700)).unwrap();
+    cleared.unwrap();
+    assert!(!work.join("old").exists());
+    assert!(!work.join("loose.tmp").exists());
+    assert!(work.join("busy/part.webm").exists());
+    clear_work(&work).unwrap();
+    assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
 }

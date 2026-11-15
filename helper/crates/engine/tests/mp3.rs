@@ -1726,3 +1726,355 @@ async fn retry_acts_only_on_a_failure_and_keeps_the_counts_right() {
     assert_eq!(e.message, "Only a failed download can be retried.");
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_a_crash_every_unfinished_download_is_checked_for_its_own_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let music = temp.path().join("Music");
+    let list = music.join("List");
+    std::fs::create_dir_all(&list).unwrap();
+    let (music, list) = (music.canonicalize().unwrap(), list.canonicalize().unwrap());
+    // The record says queued, waiting to retry, or a retry; each had in fact finished its own file before the crash
+    // (writes are coalesced). One more is queued with no file: it runs.
+    let job = |id: String, video: &str, status: &str, extra: Value| {
+        let mut j = json!({"id":id,"video_id":video,"title":video,"status":status,"progress":0,"attempts":1,"retry_at":0,"created_at":"2026-11-15T00:00:00Z","updated_at":"2026-11-15T00:00:00Z"});
+        if let (Some(j), Some(extra)) = (j.as_object_mut(), extra.as_object()) {
+            j.extend(extra.clone());
+        }
+        j
+    };
+    std::fs::write(
+        music.join("Song qqqqqqqqqqq.mp3"),
+        tagged("qqqqqqqqqqq", &job_id(11)),
+    )
+    .unwrap();
+    std::fs::write(
+        music.join("Song rrrrrrrrrrr.mp3"),
+        tagged("rrrrrrrrrrr", &job_id(12)),
+    )
+    .unwrap();
+    std::fs::write(
+        list.join("02 - Song v0000000002.mp3"),
+        tagged("v0000000002", &job_id(13)),
+    )
+    .unwrap();
+    let playlist = json!({"id":job_id(1),"list_id":"PLabcdefghij0123","title":"List","status":"running","folder":list,"total":2,"pending":[],"saved":0,"already":0,"failed":0,"cancelled":0,"skipped":0,"skipped_items":[],"created_at":"2026-11-15T00:00:00Z","updated_at":"2026-11-15T00:00:00Z"});
+    left_on_disk(
+        temp.path(),
+        &music,
+        json!([
+            job(job_id(11), "qqqqqqqqqqq", "queued", json!({})),
+            job(job_id(12), "rrrrrrrrrrr", "retrying", json!({})),
+            job(
+                job_id(13),
+                "v0000000002",
+                "queued",
+                json!({"playlist":job_id(1),"folder":list,"position":2,"total":2,"album":"List"})
+            ),
+            job(job_id(14), "zzzzzzzzzzz", "queued", json!({})),
+        ]),
+        json!([playlist]),
+    );
+    let runner = Arc::new(FakeRunner::default());
+    let engine = open(temp.path(), runner.clone()).await;
+    until(&engine, "zzzzzzzzzzz", "saved").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        runner.runs.lock().as_slice(),
+        ["zzzzzzzzzzz"],
+        "only the download with no file of its own runs"
+    );
+    for video in ["qqqqqqqqqqq", "rrrrrrrrrrr", "v0000000002"] {
+        let s = engine
+            .request("mp3Statuses", json!({"video_ids":[video]}))
+            .await
+            .unwrap();
+        assert_eq!(s["statuses"][video]["status"], "saved", "{video}");
+    }
+    let p = playlist_until(&engine, &job_id(1), |p| p["status"] == "done").await;
+    assert_eq!(p["saved"], 1, "{p}");
+    assert_eq!(
+        files(&music).iter().filter(|f| f.ends_with(".mp3")).count(),
+        3,
+        "no second copy: {:?}",
+        files(&music)
+    );
+    assert_eq!(files(&list).len(), 1);
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_video_found_saved_from_the_waiting_list_has_a_record_with_its_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let music = temp.path().join("Music");
+    let target = music.join("List");
+    std::fs::create_dir_all(&target).unwrap();
+    let target = target.canonicalize().unwrap();
+    std::fs::write(
+        target.join("01 - Song v0000000001.mp3"),
+        tagged("v0000000001", &job_id(90)),
+    )
+    .unwrap();
+    left_on_disk(
+        temp.path(),
+        &music,
+        json!([]),
+        json!([{"id":job_id(1),"list_id":"PLabcdefghij0123","title":"List","status":"running","folder":target,"total":1,"pending":[[1,"v0000000001","T1"]],"saved":0,"already":0,"failed":0,"cancelled":0,"skipped":0,"skipped_items":[],"created_at":"2026-11-15T00:00:00Z","updated_at":"2026-11-15T00:00:00Z"}]),
+    );
+    let engine = open(temp.path(), Arc::new(FakeRunner::default())).await;
+    let s = engine
+        .request("mp3Statuses", json!({"video_ids":["v0000000001"]}))
+        .await
+        .unwrap();
+    assert_eq!(
+        s["statuses"]["v0000000001"]["status"], "saved",
+        "its button shows saved: {s}"
+    );
+    let path = engine
+        .request("mp3Saved", json!({"video_id":"v0000000001"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        path["path"].as_str().unwrap(),
+        target.join("01 - Song v0000000001.mp3").to_string_lossy(),
+        "Show in Finder finds it"
+    );
+    let p = playlist_until(&engine, &job_id(1), |p| p["status"] == "done").await;
+    assert_eq!(
+        (p["saved"].as_u64(), p["left"].as_u64()),
+        (Some(1), Some(0)),
+        "{p}"
+    );
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retrying_one_video_of_a_stopped_playlist_keeps_it_stopped_never_done() {
+    let temp = tempfile::tempdir().unwrap();
+    lister(temp.path(), &listing(8));
+    let runner = Arc::new(FakeRunner::default());
+    runner.steps.lock().extend([
+        Step::Fail(Failure::permanent("The MP3 could not be written to its folder. Check that the folder exists and has free space.")),
+        Step::Hang,
+        Step::Hang,
+    ]);
+    let engine = open(temp.path(), runner.clone()).await;
+    let music = folder(&engine, temp.path()).await;
+    let r = engine
+        .request(
+            "mp3PlaylistSubmit",
+            json!({"list_id":"PLabcdefghij0123","title":"Stopped"}),
+        )
+        .await
+        .unwrap();
+    let id = r["playlist"]["id"].as_str().unwrap().to_owned();
+    engine
+        .request(
+            "mp3PlaylistFolder",
+            json!({"id":id,"path":music.join("Stopped")}),
+        )
+        .await
+        .unwrap();
+    playlist_until(&engine, &id, |p| p["failed"] == 1).await;
+    for _ in 0..400 {
+        if runner.runs.lock().len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    engine
+        .request("mp3PlaylistStop", json!({"id":id}))
+        .await
+        .unwrap();
+    let p = playlist_until(&engine, &id, |p| p["status"] == "stopped" && p["left"] == 0).await;
+    let cancelled = p["cancelled"].as_u64().unwrap();
+    assert!(cancelled >= 2, "{p}");
+    let failed =
+        engine.request("queueAttention", json!({})).await.unwrap()["mp3_attention"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    engine
+        .request("mp3Retry", json!({"id":failed}))
+        .await
+        .unwrap();
+    playlist_until(&engine, &id, |p| p["saved"] == 1 && p["left"] == 0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let p = playlist_until(&engine, &id, |_| true).await.clone();
+    assert_eq!(
+        p["status"], "stopped",
+        "never done with videos missing: {p}"
+    );
+    assert_eq!(
+        (
+            p["saved"].as_u64(),
+            p["failed"].as_u64(),
+            p["cancelled"].as_u64()
+        ),
+        (Some(1), Some(0), Some(cancelled)),
+        "{p}"
+    );
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_away_for_a_moment_does_not_stop_the_playlist() {
+    let temp = tempfile::tempdir().unwrap();
+    lister(temp.path(), &listing(4));
+    let runner = Arc::new(FakeRunner::default());
+    runner.steps.lock().extend([Step::Hang, Step::Hang]);
+    let engine = open(temp.path(), runner.clone()).await;
+    let music = folder(&engine, temp.path()).await;
+    let r = engine
+        .request(
+            "mp3PlaylistSubmit",
+            json!({"list_id":"PLabcdefghij0123","title":"Share"}),
+        )
+        .await
+        .unwrap();
+    let id = r["playlist"]["id"].as_str().unwrap().to_owned();
+    let target = music.join("Share");
+    engine
+        .request("mp3PlaylistFolder", json!({"id":id,"path":target}))
+        .await
+        .unwrap();
+    for _ in 0..400 {
+        if runner.runs.lock().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The share goes away for 300 ms, just as the next video starts.
+    std::fs::rename(&target, music.join("Share.away")).unwrap();
+    let first_two: Vec<String> = runner.runs.lock().clone();
+    for video in &first_two {
+        engine
+            .request("mp3Cancel", json!({"video_id":video}))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::fs::rename(music.join("Share.away"), &target).unwrap();
+    let p = playlist_until(&engine, &id, |p| p["status"] != "running").await;
+    assert_eq!(p["status"], "done", "{p}");
+    assert_eq!(
+        (
+            p["saved"].as_u64(),
+            p["failed"].as_u64(),
+            p["cancelled"].as_u64()
+        ),
+        (Some(1), Some(0), Some(2)),
+        "{p}"
+    );
+    assert_eq!(
+        engine.request("queueAttention", json!({})).await.unwrap()["mp3_attention_count"],
+        0
+    );
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_failure_says_whether_the_folder_is_gone_away_a_moment_or_full() {
+    use scribe_engine::mp3::{FOLDER_BACK, PLAYLIST_FOLDER_GONE, write_failure};
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("List");
+    let playlist_job = json!({"playlist":job_id(1)});
+    let full = || {
+        Failure::permanent(
+            "The MP3 could not be written to its folder. Check that the folder exists and has free space.",
+        )
+    };
+    let cancel = CancellationToken::new();
+    // Gone for good: the playlist's folder, never "check free space".
+    assert_eq!(
+        write_failure(&folder, &playlist_job, &cancel, full()).await,
+        Failure::permanent(PLAYLIST_FOLDER_GONE)
+    );
+    // Away for a moment: try again.
+    let back = folder.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        std::fs::create_dir_all(back).unwrap();
+    });
+    assert_eq!(
+        write_failure(&folder, &playlist_job, &cancel, full()).await,
+        Failure::transient(FOLDER_BACK)
+    );
+    // There and refusing the file: full (or read-only).
+    assert_eq!(
+        write_failure(&folder, &playlist_job, &cancel, full()).await,
+        full()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_while_the_last_video_runs_shows_stopped_not_done() {
+    let temp = tempfile::tempdir().unwrap();
+    lister(temp.path(), &listing(4));
+    let runner = Arc::new(FakeRunner::default());
+    // Three videos (one is private at listing): two save, the last runs until it is stopped; nothing is left waiting.
+    runner
+        .steps
+        .lock()
+        .extend([Step::Save, Step::Save, Step::Hang]);
+    let engine = open(temp.path(), runner.clone()).await;
+    let music = folder(&engine, temp.path()).await;
+    let r = engine
+        .request(
+            "mp3PlaylistSubmit",
+            json!({"list_id":"PLabcdefghij0123","title":"Last"}),
+        )
+        .await
+        .unwrap();
+    let id = r["playlist"]["id"].as_str().unwrap().to_owned();
+    engine
+        .request(
+            "mp3PlaylistFolder",
+            json!({"id":id,"path":music.join("Last")}),
+        )
+        .await
+        .unwrap();
+    playlist_until(&engine, &id, |p| p["saved"] == 2 && p["left"] == 1).await;
+    let stopped = engine
+        .request("mp3PlaylistStop", json!({"id":id}))
+        .await
+        .unwrap();
+    assert_eq!(stopped["status"], "stopped", "{stopped}");
+    let p = playlist_until(&engine, &id, |p| p["left"] == 0).await;
+    assert_eq!(
+        (
+            p["status"].as_str(),
+            p["saved"].as_u64(),
+            p["cancelled"].as_u64()
+        ),
+        (Some("stopped"), Some(2), Some(1)),
+        "{p}"
+    );
+    engine.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_helper_starts_even_when_a_leftover_child_still_holds_part_of_its_work_folder() {
+    // A crash leaves yt-dlp or FFmpeg running for a moment in the work folder; the next start must not refuse.
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let busy = root.join("data/work/busy");
+    std::fs::create_dir_all(&busy).unwrap();
+    std::fs::write(busy.join("part.webm"), b"x").unwrap();
+    std::fs::set_permissions(&busy, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let config = settings(root);
+    let library = Arc::new(Library::open(&config.read().data_dir).unwrap());
+    let opened = Engine::open_with_runners(
+        config,
+        library,
+        Arc::new(FailingPipeline),
+        Arc::new(FakeRunner::default()),
+        true,
+    )
+    .await;
+    std::fs::set_permissions(&busy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let engine = opened.expect("the helper refused to start");
+    engine.shutdown().await.unwrap();
+}

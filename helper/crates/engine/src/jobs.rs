@@ -170,14 +170,7 @@ impl Engine {
             }
         }
         // The server owns the exclusive helper lock before entering open().
-        for entry in std::fs::read_dir(&work)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                std::fs::remove_dir_all(entry.path())?;
-            } else {
-                std::fs::remove_file(entry.path())?;
-            }
-        }
+        scribe_common::clear_work(&work)?;
         let batch = read_json_optional(&data.join("current-batch.json"))
             .ok()
             .flatten()

@@ -30,15 +30,7 @@ pub fn cleanup_work(_lock: &HelperLock, data_dir: &Path) -> Result<()> {
         }
         Err(error) => return Err(error.into()),
     }
-    for item in std::fs::read_dir(&work)? {
-        let item = item?;
-        if item.file_type()?.is_dir() {
-            std::fs::remove_dir_all(item.path())?;
-        } else {
-            std::fs::remove_file(item.path())?;
-        }
-    }
-    Ok(())
+    scribe_common::clear_work(&work)
 }
 impl HelperLock {
     pub fn acquire(data_dir: &Path) -> Result<Self> {
