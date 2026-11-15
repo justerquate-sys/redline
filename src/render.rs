@@ -780,6 +780,13 @@ pub fn page(head: &Head, items: &[Item], more_items: bool, empty: &str, plan: Im
         }
         Head::Playlist { title, meta } => {
             feed_heading(&mut out, title);
+            // Download MP3s at the end of the heading row (inside it: the heading ends with its row's `</div>`).
+            let slot = crate::features::transcribe::playlist_slot(title);
+            if !slot.is_empty() && out.ends_with("</div>") {
+                out.truncate(out.len() - "</div>".len());
+                out.push_str(&slot);
+                out.push_str("</div>");
+            }
             out.push_str("<div class=\"m sub\">");
             esc_into(&mut out, &meta.join(" · "));
             out.push_str("</div>");

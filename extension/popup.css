@@ -90,6 +90,23 @@ html[data-ytc-popup-input=keyboard] #ytc-popup button,html[data-ytc-popup-input=
 #ytc-popup .ptr-error{display:block;width:100%;padding:8px;border-radius:8px;background:var(--pn);text-align:left}
 #ytc-popup .ptr-error b{overflow:hidden;font-size:13px;line-height:20px;font-weight:600;white-space:nowrap;text-overflow:ellipsis}
 #ytc-popup .ptr-error small{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+/* A notice with its remove control (×), and the MP3 rows: same surface, one line of title, one of detail. */
+.ptr-erow{display:flex;align-items:stretch;gap:2px;border-radius:8px;background:var(--pn)}
+#ytc-popup .ptr-erow .ptr-error{flex:1;min-width:0;background:none}
+#ytc-popup .ptr-x{display:flex;align-items:center;justify-content:center;flex:none;align-self:center;width:28px;height:28px;margin-right:4px;padding:0;border-radius:6px;background:none;color:var(--mu);transition:background-color var(--d-hover) var(--e-out),color var(--d-hover) var(--e-out),transform var(--d-press) var(--e-out)}
+#ytc-popup .ptr-x .tx-i{width:14px;height:14px}
+@media (hover:hover) and (pointer:fine){#ytc-popup .ptr-x:hover{background:var(--hv);color:var(--tx);transition-duration:0s,0s,var(--d-press)}}
+#ytc-popup .ptr-x:active{transform:scale(calc(1 - var(--pd-icon) * var(--mv)))}
+#queue-clear-line{justify-content:flex-end}
+.ptr-cap{font-size:13px;line-height:20px;font-weight:600}
+.ptr-mp3s{display:grid;gap:4px;max-height:200px;overflow:auto}
+.ptr-mp3{position:relative;display:flex;align-items:center;gap:8px;padding:8px;overflow:hidden;border-radius:8px;background:var(--pn)}
+.ptr-mp3[style]::after{content:"";position:absolute;left:0;bottom:0;width:var(--p,0%);height:2px;background:var(--progress)}
+.ptr-mp3t{display:grid;flex:1;min-width:0}
+#ytc-popup .ptr-mp3t b{overflow:hidden;font-size:13px;line-height:20px;font-weight:600;white-space:nowrap;text-overflow:ellipsis}
+.ptr-mp3t small{overflow:hidden;color:var(--mu);font-size:12px;line-height:16px;white-space:nowrap;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+.ptr-mp3[data-s=er] small{color:var(--er)}
+.ptr-mp3 .ptr-x{margin-right:-4px}
 #folder-picker{margin-top:12px}
 #destination{margin-bottom:8px}
 .ptr-folders{display:grid;gap:4px;max-height:220px;overflow:auto;outline-offset:2px}

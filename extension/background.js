@@ -25,7 +25,7 @@ function tr() {
   return trCore;
 }
 function trStartup() {
-  chrome.storage.local.get('ytcTranscriptsV1').then(o => { if (o.ytcTranscriptsV1) tr().then(c => c.on_startup()); }).catch(() => {});
+  chrome.storage.local.get(['ytcTranscriptsV1', 'ytcMp3V1']).then(o => { if (o.ytcTranscriptsV1 || o.ytcMp3V1) tr().then(c => c.on_startup()); }).catch(() => {});
 }
 chrome.runtime.onMessage.addListener((m, sender, respond) => {
   if (!m || typeof m.action !== 'string') return false;
@@ -34,7 +34,7 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
     .then(text => respond(JSON.parse(text)), () => respond({ ok: false, error: 'Transcripts could not start. Reload the extension.' }));
   return true;
 });
-chrome.alarms.onAlarm.addListener(a => { if (a.name === 'ytc-transcripts-status') tr().then(c => c.on_alarm()).catch(() => {}); });
+chrome.alarms.onAlarm.addListener(a => { if (a.name === 'ytc-transcripts-status' || a.name === 'ytc-mp3-status') tr().then(c => c.on_alarm()).catch(() => {}); });
 // A token an older install kept in chrome.storage.local moves out of content scripts' reach.
 function trAdopt() {
   return chrome.storage.local.get('pairingToken').then(o => {
@@ -730,7 +730,7 @@ let wasm_bindgen = (function(exports) {
                 return ret;
             },
             __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-                // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 208, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+                // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 235, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
                 const ret = makeMutClosure(arg0, arg1, wasm_bindgen_3d0bd8a515793b3f___convert__closures_____invoke___wasm_bindgen_3d0bd8a515793b3f___JsValue__core_37ee0ce0c4cd57d5___result__Result_____wasm_bindgen_3d0bd8a515793b3f___JsError___true_);
                 return ret;
             },

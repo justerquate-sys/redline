@@ -29,7 +29,7 @@ const EXPORT_FILE: &str = "redline-settings.json";
 /// Never in a settings file: the pairing token (a worker on any other machine pairs anew) and the Transcripts switch (the
 /// worker sets it once the helper says Azure is configured).
 #[cfg(feature = "transcribe")]
-const EXPORT_SKIP: &str = r#"["pairingToken","ytcTranscriptsV1"]"#;
+const EXPORT_SKIP: &str = r#"["pairingToken","ytcTranscriptsV1","ytcMp3V1"]"#;
 
 pub fn active() -> bool { ACTIVE.with(Cell::get) }
 
@@ -46,7 +46,10 @@ pub fn boot() {
     bridge::doc_body(&html(), "popup");
     bridge::storage_watch(config::STORAGE_KEY);
     #[cfg(feature = "transcribe")]
-    bridge::storage_get(crate::features::transcribe::KEY);
+    {
+        bridge::storage_get(crate::features::transcribe::KEY);
+        bridge::storage_get(crate::features::mp3::KEY);
+    }
     with(|s| s.read());
     refresh_status();
     bridge::timer(1, 1000);
@@ -123,12 +126,27 @@ pub fn on_click(act: &str, arg: &str, keyboard: bool) -> bool {
     handled
 }
 
-/// Transcripts in the popup: for someone who set the feature up, its section (the extension pages' Wasm, loaded only
-/// then); for anyone else one quiet row leading to settings. Neither talks to the helper from here.
 #[cfg(feature = "transcribe")]
-fn transcripts_section(raw: &str) {
+thread_local! {
+    /// What the two flags said (Transcripts, MP3), once each has answered; whether the section's script was loaded.
+    static SECTION: Cell<(Option<bool>, Option<bool>, bool)> = const { Cell::new((None, None, false)) };
+}
+
+/// Transcripts in the popup, for someone who set the feature up: its section (the extension pages' Wasm, loaded only
+/// then); for anyone else one quiet row leading to settings. Neither talks to the helper from here. The section's script
+/// runs for someone with Transcripts or MP3 on (a helper without Azure still makes
+/// MP3s), else the one quiet Set up row. Decided once both flags have answered, so the row never flashes.
+#[cfg(feature = "transcribe")]
+fn transcripts_section(key: &str, raw: &str) {
     let on = crate::json::parse_str(raw).as_ref().and_then(|v| v.get("on")).and_then(crate::json::Value::as_bool).unwrap_or(false);
+    let (mut tr, mut mp3, loaded) = SECTION.with(Cell::get);
+    if key == crate::features::mp3::KEY { mp3 = Some(on) } else { tr = Some(on) }
+    SECTION.with(|c| c.set((tr, mp3, loaded)));
+    let (Some(tr), Some(mp3)) = (tr, mp3) else { return };
+    if loaded { return; }
+    let on = tr || mp3;
     if on {
+        SECTION.with(|c| c.set((Some(tr), Some(mp3), true)));
         bridge::root_attr("data-tr-page", Some("popup".into()));
         bridge::load_script("transcripts-core.js");
     } else {
@@ -138,7 +156,7 @@ fn transcripts_section(raw: &str) {
 
 pub fn on_storage(key: &str, raw: &str) {
     #[cfg(feature = "transcribe")]
-    if key == crate::features::transcribe::KEY { return transcripts_section(raw); }
+    if key == crate::features::transcribe::KEY || key == crate::features::mp3::KEY { return transcripts_section(key, raw); }
     if key != config::STORAGE_KEY { return; }
     with(|s| {
         s.raw = raw.into();

@@ -45,6 +45,7 @@ pub struct AppState {
     pub library: Arc<Library>,
     pub engine: Arc<dyn EngineApi>,
     picker: Mutex<Picker>,
+    mp3_picker: Mutex<Picker>,
     connection_test: Mutex<()>,
     native_action: Arc<Mutex<()>>,
     settings_gate: tokio::sync::RwLock<()>,
@@ -60,15 +61,18 @@ impl AppState {
             library,
             engine,
             picker: Mutex::new(Picker::default()),
+            mp3_picker: Mutex::new(Picker::default()),
             connection_test: Mutex::new(()),
             native_action: Arc::new(Mutex::new(())),
             settings_gate: tokio::sync::RwLock::new(()),
         })
     }
     pub async fn shutdown(&self) {
-        if let Some(task) = self.picker.lock().await.task.take() {
-            task.abort();
-            let _ = task.await;
+        for picker in [&self.picker, &self.mp3_picker] {
+            if let Some(task) = picker.lock().await.task.take() {
+                task.abort();
+                let _ = task.await;
+            }
         }
     }
 }
@@ -83,6 +87,8 @@ pub fn valid_origin(origin: &str) -> bool {
         .strip_prefix("chrome-extension://")
         .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b)))
 }
+/// What this helper can do beyond the transcript routes of 2.0: the extension asks for an update when one is missing.
+pub const CAPABILITIES: &[&str] = &["mp3", "attention_dismiss"];
 fn validation() -> Error {
     Error::new(422, "Invalid request. Check the supplied fields.")
 }
@@ -300,6 +306,27 @@ fn public_settings(state: &AppState) -> Value {
     let s = state.settings.read();
     json!({"endpoint":normalize_speech_endpoint(&s.speech_endpoint).unwrap_or_default(),"has_api_key":!s.speech_key.is_empty(),"configured":s.configured(),"model":MODEL,"provider":"azure","use_brave_login":s.cookies_browser.split([':', '+']).next().is_some_and(|v| v.eq_ignore_ascii_case("brave"))})
 }
+/// MP3 needs no Azure: only yt-dlp, FFmpeg and FFprobe.
+fn require_tools(state: &AppState) -> Result<()> {
+    let dependencies = state.settings.read().dependencies();
+    let missing: Vec<_> = dependencies
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, value)| !value.as_bool().unwrap_or(false))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if !missing.is_empty() {
+        return Err(Error::new(
+            503,
+            format!(
+                "Missing dependencies: {}. Run setup again.",
+                missing.join(", ")
+            ),
+        ));
+    }
+    Ok(())
+}
 fn require_ready(state: &AppState, metadata_only: bool) -> Result<()> {
     let settings = state.settings.read();
     if !metadata_only && !settings.configured() {
@@ -337,7 +364,7 @@ async fn dispatch(state: Arc<AppState>, request: Request) -> Result<Value> {
         // The returned fields describe one coherent settings snapshot.
         let settings = state.settings.read().clone();
         return Ok(
-            json!({"status":"ok","configured":settings.configured(),"provider":"azure","model":MODEL,"dependencies":settings.dependencies(),"version":VERSION}),
+            json!({"status":"ok","configured":settings.configured(),"provider":"azure","model":MODEL,"dependencies":settings.dependencies(),"version":VERSION,"capabilities":CAPABILITIES}),
         );
     }
     let query: HashMap<String, String> =
@@ -513,6 +540,108 @@ async fn dispatch(state: Arc<AppState>, request: Request) -> Result<Value> {
             return state.engine.request("queueAttention", json!({})).await;
         }
         ("POST", "/queue/cancel") => return state.engine.request("cancelQueue", json!({})).await,
+        ("POST", "/queue/attention/dismiss") => {
+            let value = body(request, false, false).await?;
+            keys(&value, &["ids", "all"])?;
+            if let Some(all) = value.get("all")
+                && all != true
+            {
+                return Err(validation());
+            }
+            if value.get("all").is_none() {
+                id_list(&value, "ids", 1, 1000, true)?;
+                for id in value["ids"].as_array().into_iter().flatten() {
+                    attachment_id(id.as_str().unwrap_or(""))?;
+                }
+            }
+            return state.engine.request("dismissAttention", value).await;
+        }
+        ("GET", "/mp3/settings") => return state.engine.request("mp3Settings", json!({})).await,
+        ("POST", "/mp3/folder/choose") => return start_mp3_picker(state, None).await,
+        ("GET", "/mp3/folder/choose") => {
+            let picker = state.mp3_picker.lock().await;
+            if picker.task.as_ref().is_some_and(|t| !t.is_finished()) {
+                return Ok(json!({"pending":true}));
+            }
+            let settings = state.engine.request("mp3Settings", json!({})).await?;
+            let mut value = picker.result.clone().unwrap_or(settings);
+            if value.get("pending").is_none() {
+                value["pending"] = json!(false);
+                value["cancelled"] = json!(false);
+            }
+            return Ok(value);
+        }
+        ("POST", "/mp3/folder/reveal") => {
+            let settings = state.engine.request("mp3Settings", json!({})).await?;
+            let directory = settings["directory"].as_str().unwrap_or("");
+            if directory.is_empty() {
+                return Err(Error::conflict("Choose an MP3 folder before opening it."));
+            }
+            crate::native::reveal_export_directory(std::path::Path::new(directory)).await?;
+            return Ok(json!({"revealed":true}));
+        }
+        ("GET", "/mp3/jobs") => return state.engine.request("mp3Jobs", json!({})).await,
+        ("POST", "/mp3/jobs") => {
+            let value = body(request, false, false).await?;
+            keys(&value, &["video_id", "again"])?;
+            video_id(value["video_id"].as_str().unwrap_or(""))?;
+            if value.get("again").is_some_and(|v| !v.is_boolean()) {
+                return Err(validation());
+            }
+            require_tools(&state)?;
+            let job = state.engine.request("mp3Submit", value).await?;
+            if job["needs_folder"] == true {
+                // Asked for before any MP3 folder was chosen: the folder dialog opens now and the download continues
+                // once a folder is chosen (closing the dialog cancels it, with the reason).
+                start_mp3_picker(state, None).await?;
+            }
+            return Ok(job);
+        }
+        ("POST", "/mp3/playlists") => {
+            let value = body(request, false, false).await?;
+            keys(&value, &["list_id", "title"])?;
+            string(&value, "list_id", 10, 64, true)?;
+            string(&value, "title", 0, 300, false)?;
+            require_tools(&state)?;
+            let mut result = state.engine.request("mp3PlaylistSubmit", value).await?;
+            if result["needs_folder"] == true {
+                let id = result["playlist"]["id"].as_str().unwrap_or("").to_owned();
+                let default = result["default_folder"]
+                    .as_str()
+                    .map(std::path::PathBuf::from);
+                let picked = start_mp3_picker(state.clone(), Some((id.clone(), default))).await?;
+                if picked["pending"] != true || picked["busy"] == true {
+                    // Another folder dialog is open: this playlist waits for nothing, so it stops with the reason.
+                    let stopped = state
+                        .engine
+                        .request("mp3PlaylistFolder", json!({"id":id,"reason":"Another folder dialog is open. Finish it, then ask for the playlist again."}))
+                        .await?;
+                    return Ok(stopped);
+                }
+            }
+            // The folder's path stays in the helper.
+            return Ok(result["playlist"].take());
+        }
+        ("POST", "/mp3/status") => {
+            let value = body(request, false, false).await?;
+            keys(&value, &["video_ids", "list_ids"])?;
+            id_list(&value, "video_ids", 0, 200, true)?;
+            id_list(&value, "list_ids", 0, 20, false)?;
+            for id in value["video_ids"].as_array().into_iter().flatten() {
+                video_id(id.as_str().unwrap_or(""))?;
+            }
+            for id in value["list_ids"].as_array().into_iter().flatten() {
+                let id = id.as_str().unwrap_or("");
+                if !(10..=64).contains(&id.len())
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
+                    return Err(validation());
+                }
+            }
+            return state.engine.request("mp3Statuses", value).await;
+        }
         ("POST", "/videos/status") => {
             let value = body(request, false, false).await?;
             keys(&value, &["video_ids"])?;
@@ -622,6 +751,44 @@ async fn dispatch(state: Arc<AppState>, request: Request) -> Result<Value> {
             let path = value["path"]
                 .as_str()
                 .ok_or_else(|| Error::internal("The saved transcript could not be verified."))?;
+            crate::native::reveal_export_file(std::path::Path::new(path)).await?;
+            Ok(json!({"revealed":true}))
+        }
+        ("POST", ["mp3", "playlists", id, "stop"]) => {
+            attachment_id(id)?;
+            state
+                .engine
+                .request("mp3PlaylistStop", json!({"id":id}))
+                .await
+        }
+        ("POST", ["mp3", "playlists", id, "reveal"]) => {
+            attachment_id(id)?;
+            let value = state
+                .engine
+                .request("mp3PlaylistPath", json!({"id":id}))
+                .await?;
+            let path = value["path"]
+                .as_str()
+                .ok_or_else(|| Error::not_found("This playlist's folder is gone."))?;
+            crate::native::reveal_export_directory(std::path::Path::new(path)).await?;
+            Ok(json!({"revealed":true}))
+        }
+        ("POST", ["mp3", "videos", id, "cancel"]) => {
+            video_id(id)?;
+            state
+                .engine
+                .request("mp3Cancel", json!({"video_id":id}))
+                .await
+        }
+        ("POST", ["mp3", "videos", id, "reveal"]) => {
+            video_id(id)?;
+            let value = state
+                .engine
+                .request("mp3Saved", json!({"video_id":id}))
+                .await?;
+            let path = value["path"].as_str().ok_or_else(|| {
+                Error::not_found("This MP3 is no longer in its folder. Download it again.")
+            })?;
             crate::native::reveal_export_file(std::path::Path::new(path)).await?;
             Ok(json!({"revealed":true}))
         }
@@ -743,6 +910,77 @@ async fn start_picker(state: Arc<AppState>) -> Result<Value> {
         };
         result["pending"] = json!(false);
         task_state.picker.lock().await.result = Some(result);
+    }));
+    Ok(json!({"pending":true}))
+}
+/// The MP3 folder dialog: for the MP3 folder (`None`), or for one playlist (its id, and where the dialog opens). One
+/// at a time; a second ask while it is open answers `busy`.
+async fn start_mp3_picker(
+    state: Arc<AppState>,
+    playlist: Option<(String, Option<std::path::PathBuf>)>,
+) -> Result<Value> {
+    let mut picker = state.mp3_picker.lock().await;
+    if picker.task.as_ref().is_some_and(|t| !t.is_finished()) {
+        return Ok(json!({"pending":true,"busy":playlist.is_some()}));
+    }
+    picker.result = None;
+    let task_state = state.clone();
+    picker.task = Some(tokio::spawn(async move {
+        let engine = task_state.engine.clone();
+        if let Some((id, default)) = playlist {
+            let chosen = crate::native::choose_directory(
+                "Choose the folder for this playlist's MP3s",
+                default.as_deref(),
+            )
+            .await;
+            let input = match chosen {
+                Ok(Some(path)) => json!({"id":id,"path":path.to_string_lossy()}),
+                Ok(None) => json!({"id":id}),
+                Err(e) => json!({"id":id,"reason":e.message}),
+            };
+            if engine.request("mp3PlaylistFolder", input).await.is_err() {
+                let _ = engine
+                    .request("mp3PlaylistFolder", json!({"id":id,"reason":"Redline cannot write to that folder. Choose another one."}))
+                    .await;
+            }
+            return;
+        }
+        let chosen =
+            crate::native::choose_directory("Choose a folder for your MP3 files", None).await;
+        let mut result = match chosen {
+            Ok(Some(path)) => {
+                match engine
+                    .request("mp3SetFolder", json!({"path":path.to_string_lossy()}))
+                    .await
+                {
+                    Ok(mut v) => {
+                        v["cancelled"] = json!(false);
+                        v
+                    }
+                    Err(e) => {
+                        let _ = engine
+                            .request("mp3FolderCancelled", json!({"reason":e.message}))
+                            .await;
+                        json!({"error":e.message,"cancelled":false})
+                    }
+                }
+            }
+            Ok(None) => {
+                let _ = engine.request("mp3FolderCancelled", json!({})).await;
+                json!({"cancelled":true})
+            }
+            Err(e) => {
+                let _ = engine
+                    .request("mp3FolderCancelled", json!({"reason":e.message}))
+                    .await;
+                json!({"error":e.message,"cancelled":false})
+            }
+        };
+        if let Ok(settings) = engine.request("mp3Settings", json!({})).await {
+            result["directory"] = settings["directory"].clone();
+        }
+        result["pending"] = json!(false);
+        task_state.mp3_picker.lock().await.result = Some(result);
     }));
     Ok(json!({"pending":true}))
 }

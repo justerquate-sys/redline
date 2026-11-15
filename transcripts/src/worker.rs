@@ -6,7 +6,7 @@
 //! message, so a YouTube page of an unconfigured user causes no request and no native-messaging attempt; only opening
 //! settings (an explicit act) probes.
 
-use crate::{channel, core, host, icon, plan};
+use crate::{channel, core, host, icon, mp3, plan};
 use js_sys::Promise;
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -25,6 +25,11 @@ const RECONNECT_RECORD: &str = "lastReconnect";
 /// The person turned Transcripts off; a settings read must not turn it back on by itself.
 const OFF_RECORD: &str = "turnedOff";
 const MAX_PREVIEWS: usize = 200;
+/// The person turned MP3 downloads off (their own switch: Transcripts' switch does not hold MP3).
+const MP3_OFF_RECORD: &str = "mp3Off";
+const MP3_ALARM: &str = "ytc-mp3-status";
+/// How often the worker reads the MP3 queue while a download runs (a download moves fast; idle reads nothing).
+const MP3_POLL_MS: f64 = 1000.;
 /// Passive status reads may ask the native host to start a stopped helper at most this often.
 const RECONNECT_EVERY_MS: f64 = 5.0 * 60.0 * 1000.0;
 /// Read attempts while the helper does not answer and the last status had work in it (10 minutes at the alarm's pace).
@@ -44,6 +49,13 @@ struct Worker {
     toolbar: Toolbar,
     live: Value,
     last_push: String,
+    pending_mp3: Vec<(String, Promise)>,
+    mp3_polling: bool,
+    mp3_live: Value,
+    mp3_lists: Value,
+    mp3_last_push: String,
+    /// The helper's MP3 ability was checked since this worker started.
+    mp3_checked: bool,
 }
 
 #[derive(Default)]
@@ -63,7 +75,7 @@ struct Toolbar {
 }
 
 thread_local! {
-    static W: RefCell<Worker> = RefCell::new(Worker { live: json!({}), ..Worker::default() });
+    static W: RefCell<Worker> = RefCell::new(Worker { live: json!({}), mp3_live: json!({}), mp3_lists: json!({}), ..Worker::default() });
 }
 
 fn with<R>(f: impl FnOnce(&mut Worker) -> R) -> R {
@@ -532,7 +544,7 @@ async fn set_enabled(on: bool) {
 /// finds its registration: then the controls would fail forever, so the flag goes. A stopped helper that may return
 /// keeps the feature.
 async fn clear_flag_if_removed() {
-    if !flag_on().await {
+    if !flag_on().await && !mp3_flag_on().await {
         return;
     }
     let port_down = helper("/health", Options { public: true, can_reconnect: false, timeout_ms: 2000., ..Options::default() }).await.is_err();
@@ -543,7 +555,141 @@ async fn clear_flag_if_removed() {
     let v: Value = serde_json::from_str(&answer).unwrap_or(Value::Null);
     if v["native_error"].as_str().is_some_and(|e| e.to_ascii_lowercase().contains("not found")) {
         set_enabled(false).await;
+        set_mp3(false).await;
     }
+}
+
+// ---------------------------------------------------------------- MP3 downloads
+
+async fn mp3_flag_on() -> bool {
+    !host::local_read(mp3::KEY).await.is_empty()
+}
+
+/// The flag YouTube tabs read for the MP3 controls. On only with a paired helper that can make MP3s, and never while the
+/// person has MP3 turned off. Transcripts' own switch and Azure play no part: an MP3 costs nothing and needs no key.
+async fn set_mp3(on: bool) {
+    let on = on && host::vault_read(MP3_OFF_RECORD).await.is_empty() && !host::vault_read(TOKEN_KEY).await.is_empty();
+    let was = mp3_flag_on().await;
+    if on && !was {
+        host::local_write(mp3::KEY, r#"{"on":true}"#).await;
+    } else if !on && was {
+        host::local_remove(mp3::KEY).await;
+    }
+}
+
+pub fn can_mp3(health: &Value) -> bool {
+    health["capabilities"].as_array().is_some_and(|a| a.iter().any(|c| c == "mp3"))
+}
+
+/// Follows what the helper says it can do: a helper without MP3 (an older install) takes the MP3 controls away.
+async fn sync_mp3(health: &Value) {
+    set_mp3(can_mp3(health)).await;
+}
+
+/// Once per worker start, a quiet look at the helper's abilities (public `/health`, no pairing, no native host): an
+/// updated helper brings the MP3 controls without opening settings.
+fn check_mp3_once() {
+    if with(|w| std::mem::replace(&mut w.mp3_checked, true)) {
+        return;
+    }
+    spawn_local(async {
+        if let Ok(health) = helper("/health", Options { public: true, can_reconnect: false, can_pair: false, timeout_ms: 4000., ..Options::default() }).await {
+            sync_mp3(&health).await;
+        }
+    });
+}
+
+fn update_message(e: Failure) -> Failure {
+    if e.status == 404 { Failure { message: plan::UPDATE_HELPER.into(), status: 404 } } else { e }
+}
+
+async fn start_mp3(id: String, again: bool) -> Result<Value, Failure> {
+    if !core::valid_video_id(&id) {
+        return Err("Invalid YouTube video identifier.".into());
+    }
+    // A second click while the first is on its way is the same request.
+    if let Some(p) = with(|w| w.pending_mp3.iter().find(|(i, _)| *i == id).map(|(_, p)| p.clone())) {
+        return await_promise(p).await;
+    }
+    let key = id.clone();
+    let p = future_to_promise(async move {
+        let r = helper("/mp3/jobs", Options { body: Some(json!({"video_id":key,"again":again})), ..post() }).await.map_err(update_message).map(|job| {
+            json!({"status":job["status"],"needs_folder":job["needs_folder"] == true,"progress":job["progress"],"reason":job["error"]})
+        });
+        with(|w| w.pending_mp3.retain(|(i, _)| *i != key));
+        to_js(r)
+    });
+    with(|w| w.pending_mp3.push((id, p.clone())));
+    let r = await_promise(p).await;
+    if r.is_ok() {
+        spawn_local(mp3_watch());
+    }
+    r
+}
+
+/// While downloads run, their stage and percent go to the YouTube tabs and the extension's pages each second; when the
+/// last one ends they get one last message and the worker goes quiet (no timer, no alarm).
+async fn mp3_watch() {
+    if with(|w| std::mem::replace(&mut w.mp3_polling, true)) {
+        return;
+    }
+    host::alarm_on(MP3_ALARM, 0.5);
+    let mut misses = 0u32;
+    loop {
+        let (live, lists, offline) = match helper("/mp3/jobs", passive()).await {
+            Ok(jobs) => {
+                misses = 0;
+                (mp3::live(&jobs), mp3::live_playlists(&jobs), false)
+            }
+            Err(_) => {
+                misses += 1;
+                (with(|w| w.mp3_live.clone()), with(|w| w.mp3_lists.clone()), true)
+            }
+        };
+        push_mp3(&live, &lists, offline);
+        let busy = live.as_object().is_some_and(|m| !m.is_empty()) || lists.as_object().is_some_and(|m| !m.is_empty());
+        if !busy || misses > 120 {
+            break;
+        }
+        host::wait(if offline { 5000. } else { MP3_POLL_MS }).await;
+    }
+    with(|w| w.mp3_polling = false);
+    host::alarm_off(MP3_ALARM);
+}
+
+fn push_mp3(live: &Value, lists: &Value, offline: bool) {
+    let message = json!({"live":live,"playlists":lists,"offline":offline}).to_string();
+    let (changed, had) = with(|w| {
+        let had = w.mp3_live.as_object().is_some_and(|m| !m.is_empty()) || w.mp3_lists.as_object().is_some_and(|m| !m.is_empty());
+        w.mp3_live = live.clone();
+        w.mp3_lists = lists.clone();
+        let changed = w.mp3_last_push != message;
+        if changed {
+            w.mp3_last_push = message.clone();
+        }
+        (changed, had)
+    });
+    if changed && (had || offline || live.as_object().is_some_and(|m| !m.is_empty()) || lists.as_object().is_some_and(|m| !m.is_empty())) {
+        host::tabs_push(&format!("tsm:{message}"));
+        host::pages_push();
+    }
+}
+
+/// A page load may ask the native host to start a stopped helper at most once in 5 minutes, remembered across the
+/// worker's sleeps.
+async fn may_reconnect() -> bool {
+    let now = host::epoch();
+    let stored = host::vault_read(RECONNECT_RECORD).await.parse::<f64>().unwrap_or(0.);
+    let due = with(|w| {
+        let last = w.last_reconnect.max(stored);
+        let due = now - last > RECONNECT_EVERY_MS;
+        w.last_reconnect = if due { now } else { last };
+        due
+    });
+    if due {
+        host::vault_write(RECONNECT_RECORD, &now.to_string()).await;
+    }
+    due
 }
 
 async fn settings_read(o: Options) -> Result<Value, Failure> {
@@ -556,8 +702,13 @@ async fn route(message: &Value, sender: &Value, trusted: bool) -> Result<Value, 
     let action = message["action"].as_str().unwrap_or("");
     // Turned off is enforced here, not only by hiding the controls: a tab's request already on its way when the owner
     // turned the feature off must not start work that costs money. The extension's own pages stay able to turn it on.
-    if !trusted && !host::vault_read(OFF_RECORD).await.is_empty() {
+    let is_mp3 = plan::MP3_ACTIONS.contains(&action);
+    if !trusted && !is_mp3 && !host::vault_read(OFF_RECORD).await.is_empty() {
         return Err(Failure { message: "Transcripts are turned off.".into(), status: 403 });
+    }
+    // MP3 has its own switch, enforced here the same way.
+    if !trusted && is_mp3 && !host::vault_read(MP3_OFF_RECORD).await.is_empty() {
+        return Err(Failure { message: "MP3 downloads are turned off.".into(), status: 403 });
     }
     if let Some(p) = plan::plan(message, trusted)? {
         let path = p["path"].as_str().unwrap_or("/").to_owned();
@@ -579,6 +730,14 @@ async fn route(message: &Value, sender: &Value, trusted: bool) -> Result<Value, 
             return result;
         }
         let result = helper(&path, o).await;
+        if action == "health" && let Ok(health) = &result {
+            sync_mp3(health).await;
+        }
+        if action == "dismissAttention" && result.is_ok() {
+            spawn_local(async {
+                let _ = refresh_invalidate().await;
+            });
+        }
         if action == "saveAzureSettings" && let Ok(saved) = &result {
             // Saving a connection is asking for the feature.
             host::vault_remove(OFF_RECORD).await;
@@ -605,17 +764,8 @@ async fn route(message: &Value, sender: &Value, trusted: bool) -> Result<Value, 
             });
             // A page load asks at most once in a while to start a stopped helper (it may be stopped on purpose); the
             // card stays quiet either way. Across sleeps too: the worker sleeps between pages.
-            let now = host::epoch();
-            let stored = host::vault_read(RECONNECT_RECORD).await.parse::<f64>().unwrap_or(0.);
-            let may_start = with(|w| {
-                let last = w.last_reconnect.max(stored);
-                let due = now - last > RECONNECT_EVERY_MS;
-                w.last_reconnect = if due { now } else { last };
-                due
-            });
-            if may_start {
-                host::vault_write(RECONNECT_RECORD, &now.to_string()).await;
-            }
+            let may_start = may_reconnect().await;
+            check_mp3_once();
             let o = Options { can_reconnect: may_start, can_pair: may_start, timeout_ms: 8000., ..Options::default() };
             let mut r = video_statuses(ids, o).await?;
             let active = r["statuses"].as_object().is_some_and(|m| m.values().any(|s| matches!(s["status"].as_str(), Some("queued" | "downloading" | "preparing" | "transcribing"))));
@@ -629,6 +779,91 @@ async fn route(message: &Value, sender: &Value, trusted: bool) -> Result<Value, 
                 });
             }
             Ok(r)
+        }
+        "startMp3" => start_mp3(message["videoId"].as_str().unwrap_or("").to_owned(), message["again"] == true).await,
+        "cancelMp3" => {
+            let id = message["videoId"].as_str().unwrap_or("");
+            let r = helper(&format!("/mp3/videos/{id}/cancel"), Options { can_reconnect: false, ..post() }).await.map_err(update_message)?;
+            spawn_local(mp3_watch());
+            Ok(json!({"status":r["status"]}))
+        }
+        "startMp3Playlist" => {
+            let list = plan::list_id(&message["listId"])?;
+            let mut body = json!({"list_id":list});
+            if let Some(title) = message["title"].as_str().filter(|t| !t.trim().is_empty()) {
+                body["title"] = json!(title);
+            }
+            let p = helper("/mp3/playlists", Options { body: Some(body), timeout_ms: 30000., ..post() }).await.map_err(update_message)?;
+            spawn_local(mp3_watch());
+            Ok(mp3::playlist_card(&p))
+        }
+        "stopMp3Playlist" | "revealMp3Playlist" => {
+            let id = message["id"].as_str().unwrap_or("");
+            let step = if action == "stopMp3Playlist" { "stop" } else { "reveal" };
+            let p = helper(&format!("/mp3/playlists/{id}/{step}"), Options { can_reconnect: false, ..post() }).await.map_err(update_message)?;
+            spawn_local(mp3_watch());
+            Ok(if step == "stop" { mp3::playlist_card(&p) } else { json!({"revealed":p["revealed"] == true}) })
+        }
+        "getMp3Statuses" => {
+            let ids: Vec<String> = message["videoIds"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned)).fold(vec![], |mut a, id| {
+                if !a.contains(&id) {
+                    a.push(id);
+                }
+                a
+            });
+            check_mp3_once();
+            let lists: Vec<String> = message["listIds"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+            if ids.is_empty() && lists.is_empty() {
+                return Ok(json!({"statuses":{}}));
+            }
+            let may_start = may_reconnect().await;
+            let mut body = json!({"video_ids":ids});
+            if !lists.is_empty() {
+                body["list_ids"] = json!(lists);
+            }
+            let o = Options { method: "POST".into(), body: Some(body), read_only: true, can_reconnect: may_start, can_pair: may_start, timeout_ms: 8000., ..Options::default() };
+            // An older helper has no MP3 route: the cards stay quiet, a click says to update it.
+            let answer = match helper("/mp3/status", o).await {
+                Err(e) if e.status == 404 => return Ok(json!({"statuses":{}})),
+                other => other?,
+            };
+            let mut r = mp3::card_statuses(&answer, &ids);
+            r["playlists"] = mp3::list_cards(&answer, &lists);
+            let active = r["statuses"].as_object().is_some_and(|m| m.values().any(|s| mp3::active(s["s"].as_str().unwrap_or("")))) || r["playlists"].as_object().is_some_and(|m| m.values().any(|p| mp3::playlist_active(p["status"].as_str().unwrap_or(""))));
+            if active {
+                spawn_local(mp3_watch());
+            }
+            r["live"] = with(|w| w.mp3_live.clone());
+            Ok(r)
+        }
+        "revealMp3" => {
+            let id = message["videoId"].as_str().unwrap_or("");
+            let r = helper(&format!("/mp3/videos/{id}/reveal"), Options { can_reconnect: false, ..post() }).await.map_err(update_message)?;
+            Ok(json!({"revealed":r["revealed"] == true}))
+        }
+        "getMp3Jobs" => {
+            let jobs = helper("/mp3/jobs", Options { can_reconnect: false, ..Options::default() }).await.map_err(update_message)?;
+            if mp3::live(&jobs).as_object().is_some_and(|m| !m.is_empty()) || mp3::live_playlists(&jobs).as_object().is_some_and(|m| !m.is_empty()) {
+                spawn_local(mp3_watch());
+            }
+            Ok(jobs)
+        }
+        "mp3TurnOff" => {
+            let kept = host::vault_write(MP3_OFF_RECORD, "1").await;
+            set_mp3(false).await;
+            if !kept {
+                return Err(Failure { message: "Could not save that MP3 downloads are off. Try again.".into(), status: 500 });
+            }
+            Ok(json!({"mp3_on":false,"mp3_off":true}))
+        }
+        "mp3TurnOn" => {
+            host::vault_remove(MP3_OFF_RECORD).await;
+            let health = helper("/health", Options { public: true, can_reconnect: false, ..Options::default() }).await?;
+            sync_mp3(&health).await;
+            if !can_mp3(&health) {
+                return Err(plan::UPDATE_HELPER.into());
+            }
+            Ok(json!({"mp3_on":mp3_flag_on().await,"mp3_off":false}))
         }
         "revealVideoFile" => {
             let id = message["videoId"].as_str().unwrap_or("");
@@ -714,7 +949,7 @@ async fn route(message: &Value, sender: &Value, trusted: bool) -> Result<Value, 
             let _ = settings_read(Options::default()).await;
             Ok(json!({"paired":true}))
         }
-        "getSettings" => Ok(json!({"paired":!host::vault_read(TOKEN_KEY).await.is_empty(),"on":flag_on().await,"turned_off":!host::vault_read(OFF_RECORD).await.is_empty()})),
+        "getSettings" => Ok(json!({"paired":!host::vault_read(TOKEN_KEY).await.is_empty(),"on":flag_on().await,"turned_off":!host::vault_read(OFF_RECORD).await.is_empty(),"mp3_on":mp3_flag_on().await,"mp3_off":!host::vault_read(MP3_OFF_RECORD).await.is_empty()})),
         "turnOff" => {
             let kept = host::vault_write(OFF_RECORD, "1").await;
             set_enabled(false).await;
@@ -737,6 +972,7 @@ async fn route(message: &Value, sender: &Value, trusted: bool) -> Result<Value, 
         }
         "forgetSettings" => {
             host::vault_remove(TOKEN_KEY).await;
+            set_mp3(false).await;
             Ok(json!({"paired":false}))
         }
         _ => Err("Unknown extension request.".into()),
@@ -752,14 +988,14 @@ pub async fn on_message(message: &str, sender: &str) -> String {
         Err(e) => return json!({"ok":false,"error":e}).to_string(),
     };
     let result = route(&message, &sender, trusted).await;
-    let refreshes = matches!(message["action"].as_str(), Some("startJob" | "startChannelImport" | "queueChannelPreview" | "cancelChannelPreview" | "cancelJob" | "cancelVideo" | "cancelQueue" | "exportJobs" | "connectHelper" | "saveSettings" | "channelPanel"));
+    let refreshes = matches!(message["action"].as_str(), Some("dismissAttention" | "startJob" | "startChannelImport" | "queueChannelPreview" | "cancelChannelPreview" | "cancelJob" | "cancelVideo" | "cancelQueue" | "exportJobs" | "connectHelper" | "saveSettings" | "channelPanel"));
     if refreshes {
         spawn_local(async {
             let _ = refresh_invalidate().await;
         });
     }
     // An open library follows what happened elsewhere at once, rather than at its slow idle poll.
-    let changes = refreshes || matches!(message["action"].as_str(), Some("moveJobs" | "createFolder" | "setDefaultFolder" | "revealVideoFile"));
+    let changes = refreshes || matches!(message["action"].as_str(), Some("moveJobs" | "createFolder" | "setDefaultFolder" | "revealVideoFile" | "startMp3" | "cancelMp3" | "startMp3Playlist" | "stopMp3Playlist" | "mp3TurnOff" | "mp3TurnOn"));
     if changes && result.is_ok() {
         host::pages_push();
     }
@@ -989,11 +1225,17 @@ async fn refresh_toolbar() -> Result<(), Failure> {
 
 /// The periodic wake while work is active.
 pub async fn on_alarm() {
+    if mp3_flag_on().await {
+        spawn_local(mp3_watch());
+    }
     let _ = refresh_toolbar().await;
 }
 
 /// The browser started and the feature is on: one read, in case work resumed. Never pairs or starts the helper.
 pub async fn on_startup() {
+    if mp3_flag_on().await {
+        spawn_local(mp3_watch());
+    }
     let _ = refresh_toolbar().await;
 }
 

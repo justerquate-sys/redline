@@ -1,0 +1,1060 @@
+#![allow(clippy::unwrap_used)]
+//! The MP3 queue's rules with a stand-in download (no network): folder first, one job per video, saved stays saved,
+//! blips retried with a pause, real failures shown at once, cancel, restart, and removing failures from "needs
+//! attention". Plus, with FFmpeg present, a real conversion of synthetic audio through the same code a download uses.
+use futures_util::future::BoxFuture;
+use parking_lot::{Mutex, RwLock};
+use scribe_common::{Settings, SharedSettings};
+use scribe_engine::{
+    Engine,
+    mp3::{Failure, Mp3Runner, Report},
+    pipeline::{PipelineRunner, RunFuture, Update},
+};
+use scribe_library::Library;
+use serde_json::{Value, json};
+use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
+
+/// What the stand-in download does on each attempt, in order; then it saves.
+#[derive(Clone)]
+enum Step {
+    Save,
+    Fail(Failure),
+    /// Waits for cancellation (a long download).
+    Hang,
+}
+#[derive(Default)]
+struct FakeRunner {
+    steps: Mutex<VecDeque<Step>>,
+    runs: Mutex<Vec<String>>,
+    jobs: Mutex<Vec<Value>>,
+}
+/// An MP3 as Redline writes it, as far as the "already saved" check reads: an ID3v2.3 tag with the source address.
+fn tagged(video: &str) -> Vec<u8> {
+    let body = format!("\0comment\0https://www.youtube.com/watch?v={video}").into_bytes();
+    let mut frame = b"TXXX".to_vec();
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend(body);
+    let n = frame.len();
+    let mut out = vec![
+        b'I',
+        b'D',
+        b'3',
+        3,
+        0,
+        0,
+        (n >> 21 & 0x7f) as u8,
+        (n >> 14 & 0x7f) as u8,
+        (n >> 7 & 0x7f) as u8,
+        (n & 0x7f) as u8,
+    ];
+    out.extend(frame);
+    out.extend_from_slice(&[0xff, 0xfb, 0x90, 0x64]);
+    out
+}
+impl Mp3Runner for FakeRunner {
+    fn run(
+        &self,
+        _settings: Settings,
+        job: Value,
+        folder: PathBuf,
+        _work: PathBuf,
+        report: Report,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'static, Result<PathBuf, Failure>> {
+        let step = self.steps.lock().pop_front().unwrap_or(Step::Save);
+        self.jobs.lock().push(job.clone());
+        let video = job["video_id"].as_str().unwrap().to_owned();
+        self.runs.lock().push(video.clone());
+        Box::pin(async move {
+            report(json!({"title":format!("Song {video}: \"live\""),"progress":40}));
+            match step {
+                Step::Save => {
+                    let temp =
+                        folder.join(format!(".redline-{}.mp3.part", job["id"].as_str().unwrap()));
+                    std::fs::write(&temp, tagged(&video)).unwrap();
+                    let stem =
+                        scribe_engine::mp3::file_stem(&format!("Song {video}: \"live\""), &video);
+                    Ok(scribe_engine::mp3::publish(
+                        &temp,
+                        &folder,
+                        &scribe_engine::mp3::playlist_stem(&job, &stem),
+                    )
+                    .unwrap())
+                }
+                Step::Fail(f) => Err(f),
+                Step::Hang => {
+                    cancel.cancelled().await;
+                    Err(Failure {
+                        message: "Cancelled.".into(),
+                        retry: scribe_engine::mp3::Retry::Never,
+                        cancelled: true,
+                    })
+                }
+            }
+        })
+    }
+}
+struct FailingPipeline;
+impl PipelineRunner for FailingPipeline {
+    fn run(
+        &self,
+        _: Settings,
+        _: Value,
+        _: Update,
+        _: PathBuf,
+        _: PathBuf,
+        _: CancellationToken,
+    ) -> RunFuture {
+        Box::pin(async {
+            Err(scribe_common::Error::bad_request(
+                "Synthetic transcription failure.",
+            ))
+        })
+    }
+}
+fn settings(root: &std::path::Path) -> SharedSettings {
+    Arc::new(RwLock::new(Settings {
+        root: root.into(),
+        data_dir: root.join("data"),
+        speech_key: String::new(),
+        speech_endpoint: String::new(),
+        helper_token: "test-token".into(),
+        ffmpeg_location: String::new(),
+        cookies_browser: String::new(),
+        js_runtime: String::new(),
+        chunk_seconds: 600,
+        audio_speed: 1.0,
+    }))
+}
+async fn open(root: &std::path::Path, runner: Arc<FakeRunner>) -> Engine {
+    let config = settings(root);
+    let library = Arc::new(Library::open(&config.read().data_dir).unwrap());
+    Engine::open_with_runners(config, library, Arc::new(FailingPipeline), runner, true)
+        .await
+        .unwrap()
+}
+async fn until(engine: &Engine, video: &str, status: &str) -> Value {
+    for _ in 0..40_000 {
+        let s = engine
+            .request("mp3Statuses", json!({"video_ids":[video]}))
+            .await
+            .unwrap();
+        if s["statuses"][video]["status"] == status {
+            return s["statuses"][video].clone();
+        }
+        if s["statuses"][video]["status"] == "failed" && status != "failed" {
+            panic!("{video} failed instead of {status}: {s}");
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!(
+        "{video} never became {status}: {}",
+        engine.request("mp3Jobs", json!({})).await.unwrap()
+    );
+}
+async fn folder(engine: &Engine, root: &std::path::Path) -> PathBuf {
+    let dir = root.join("Music");
+    std::fs::create_dir_all(&dir).unwrap();
+    engine
+        .request("mp3SetFolder", json!({"path":dir}))
+        .await
+        .unwrap();
+    dir.canonicalize().unwrap()
+}
+fn files(dir: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    v.sort();
+    v
+}
+
+#[tokio::test]
+async fn the_first_mp3_waits_for_a_folder_then_saves_once_and_again_only_when_asked() {
+    let temp = tempfile::tempdir().unwrap();
+    let runner = Arc::new(FakeRunner::default());
+    let engine = open(temp.path(), runner.clone()).await;
+    let job = engine
+        .request("mp3Submit", json!({"video_id":"abcdefghijk"}))
+        .await
+        .unwrap();
+    assert_eq!(job["status"], "folder");
+    assert_eq!(job["needs_folder"], true);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        runner.runs.lock().is_empty(),
+        "nothing runs before a folder is chosen"
+    );
+    // The same request again is the same job, not a second one.
+    let same = engine
+        .request("mp3Submit", json!({"video_id":"abcdefghijk"}))
+        .await
+        .unwrap();
+    assert_eq!(same["id"], job["id"]);
+    let dir = folder(&engine, temp.path()).await;
+    until(&engine, "abcdefghijk", "saved").await;
+    assert_eq!(files(&dir), vec!["Song abcdefghijk - 'live'.mp3"]);
+    // Saved: asking again is that file; "again" downloads it once more, beside it.
+    let again = engine
+        .request("mp3Submit", json!({"video_id":"abcdefghijk"}))
+        .await
+        .unwrap();
+    assert_eq!(again["id"], job["id"]);
+    assert_eq!(again["file"], "Song abcdefghijk - 'live'.mp3");
+    assert!(
+        again
+            .to_string()
+            .find(&dir.to_string_lossy().into_owned())
+            .is_none(),
+        "no paths reach the extension"
+    );
+    engine
+        .request("mp3Submit", json!({"video_id":"abcdefghijk","again":true}))
+        .await
+        .unwrap();
+    for _ in 0..2000 {
+        if files(&dir).len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        files(&dir),
+        vec![
+            "Song abcdefghijk - 'live' (2).mp3",
+            "Song abcdefghijk - 'live'.mp3"
+        ]
+    );
+    assert_eq!(runner.runs.lock().len(), 2);
+    let path = engine
+        .request("mp3Saved", json!({"video_id":"abcdefghijk"}))
+        .await
+        .unwrap();
+    assert!(path["path"].as_str().unwrap().ends_with("(2).mp3"));
+    // Deleted in Finder: the card goes back to idle.
+    for f in files(&dir) {
+        std::fs::remove_file(dir.join(f)).unwrap();
+    }
+    let s = engine
+        .request("mp3Statuses", json!({"video_ids":["abcdefghijk"]}))
+        .await
+        .unwrap();
+    assert!(s["statuses"].get("abcdefghijk").is_none(), "{s}");
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn closing_the_folder_dialog_cancels_with_the_reason() {
+    let temp = tempfile::tempdir().unwrap();
+    let runner = Arc::new(FakeRunner::default());
+    let engine = open(temp.path(), runner.clone()).await;
+    engine
+        .request("mp3Submit", json!({"video_id":"abcdefghijk"}))
+        .await
+        .unwrap();
+    engine
+        .request("mp3FolderCancelled", json!({}))
+        .await
+        .unwrap();
+    let s = until(&engine, "abcdefghijk", "cancelled").await;
+    assert_eq!(s["reason"], scribe_engine::mp3::NO_FOLDER);
+    assert!(runner.runs.lock().is_empty());
+    // A later request asks for the folder again.
+    let job = engine
+        .request("mp3Submit", json!({"video_id":"abcdefghijk"}))
+        .await
+        .unwrap();
+    assert_eq!(job["needs_folder"], true);
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_restart_while_the_folder_dialog_is_open_cancels_with_the_reason() {
+    let temp = tempfile::tempdir().unwrap();
+    let engine = open(temp.path(), Arc::new(FakeRunner::default())).await;
+    engine
+        .request("mp3Submit", json!({"video_id":"abcdefghijk"}))
+        .await
+        .unwrap();
+    drop(engine);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let engine = open(temp.path(), Arc::new(FakeRunner::default())).await;
+    let s = until(&engine, "abcdefghijk", "cancelled").await;
+    assert_eq!(s["reason"], scribe_engine::mp3::NO_FOLDER);
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn blips_are_retried_with_a_pause_and_real_failures_are_shown_at_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let runner = Arc::new(FakeRunner::default());
+    runner.steps.lock().extend([
+        Step::Fail(Failure::transient("The download was interrupted.")),
+        Step::Fail(Failure::transient("The download was interrupted.")),
+        Step::Save,
+        Step::Fail(Failure::permanent("This video is private.")),
+    ]);
+    let engine = open(temp.path(), runner.clone()).await;
+    folder(&engine, temp.path()).await;
+    engine
+        .request("mp3Submit", json!({"video_id":"aaaaaaaaaaa"}))
+        .await
+        .unwrap();
+    let waiting = until(&engine, "aaaaaaaaaaa", "retrying").await;
+    assert_eq!(waiting["reason"], "The download was interrupted.");
+    until(&engine, "aaaaaaaaaaa", "saved").await;
+    assert_eq!(runner.runs.lock().len(), 3, "two blips, then saved");
+    engine
+        .request("mp3Submit", json!({"video_id":"bbbbbbbbbbb"}))
+        .await
+        .unwrap();
+    let failed = until(&engine, "bbbbbbbbbbb", "failed").await;
+    assert_eq!(failed["reason"], "This video is private.");
+    assert_eq!(
+        runner.runs.lock().len(),
+        4,
+        "no retry storm for a private video"
+    );
+    let jobs = engine.request("mp3Jobs", json!({})).await.unwrap();
+    assert_eq!(
+        jobs["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["video_id"] == "aaaaaaaaaaa")
+            .unwrap()["attempts"],
+        3
+    );
+    // Retrying a failure is a new request: it runs again.
+    runner.steps.lock().push_back(Step::Save);
+    engine
+        .request("mp3Submit", json!({"video_id":"bbbbbbbbbbb"}))
+        .await
+        .unwrap();
+    until(&engine, "bbbbbbbbbbb", "saved").await;
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_blip_that_never_clears_fails_after_four_attempts() {
+    let temp = tempfile::tempdir().unwrap();
+    let runner = Arc::new(FakeRunner::default());
+    runner
+        .steps
+        .lock()
+        .extend((0..6).map(|_| Step::Fail(Failure::transient("The download was interrupted."))));
+    let engine = open(temp.path(), runner.clone()).await;
+    folder(&engine, temp.path()).await;
+    engine
+        .request("mp3Submit", json!({"video_id":"aaaaaaaaaaa"}))
+        .await
+        .unwrap();
+    until(&engine, "aaaaaaaaaaa", "failed").await;
+    assert_eq!(
+        runner.runs.lock().len(),
+        scribe_engine::mp3::MAX_ATTEMPTS as usize
+    );
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancel_stops_a_running_download_and_the_queue_goes_on() {
+    let temp = tempfile::tempdir().unwrap();
+    let runner = Arc::new(FakeRunner::default());
+    runner.steps.lock().push_back(Step::Hang);
+    let engine = open(temp.path(), runner.clone()).await;
+    let dir = folder(&engine, temp.path()).await;
+    engine
+        .request("mp3Submit", json!({"video_id":"aaaaaaaaaaa"}))
+        .await
+        .unwrap();
+    engine
+        .request("mp3Submit", json!({"video_id":"bbbbbbbbbbb"}))
+        .await
+        .unwrap();
+    until(&engine, "aaaaaaaaaaa", "downloading").await;
+    // Two at once: the second is not held up by a long first one.
+    until(&engine, "bbbbbbbbbbb", "saved").await;
+    let s = engine
+        .request("mp3Statuses", json!({"video_ids":["aaaaaaaaaaa"]}))
+        .await
+        .unwrap();
+    assert_eq!(s["statuses"]["aaaaaaaaaaa"]["status"], "downloading");
+    let r = engine
+        .request("mp3Cancel", json!({"video_id":"aaaaaaaaaaa"}))
+        .await
+        .unwrap();
+    assert_eq!(r["status"], "cancelled");
+    assert_eq!(
+        until(&engine, "aaaaaaaaaaa", "cancelled").await["status"],
+        "cancelled"
+    );
+    assert_eq!(files(&dir).len(), 1);
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_restart_runs_interrupted_downloads_again_and_keeps_dismissals() {
+    let temp = tempfile::tempdir().unwrap();
+    let runner = Arc::new(FakeRunner::default());
+    runner.steps.lock().extend([
+        Step::Fail(Failure::permanent("This video is private.")),
+        Step::Hang,
+    ]);
+    let engine = open(temp.path(), runner.clone()).await;
+    let dir = folder(&engine, temp.path()).await;
+    std::fs::write(
+        dir.join(".redline-cccccccccccccccccccccccccccccccc.mp3.part"),
+        b"half",
+    )
+    .unwrap();
+    engine
+        .request("mp3Submit", json!({"video_id":"aaaaaaaaaaa"}))
+        .await
+        .unwrap();
+    until(&engine, "aaaaaaaaaaa", "failed").await;
+    engine
+        .request("mp3Submit", json!({"video_id":"bbbbbbbbbbb"}))
+        .await
+        .unwrap();
+    until(&engine, "bbbbbbbbbbb", "downloading").await;
+    let attention = engine.request("queueAttention", json!({})).await.unwrap();
+    assert_eq!(attention["mp3_attention_count"], 1);
+    let id = attention["mp3_attention"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let after = engine
+        .request("dismissAttention", json!({"ids":[id]}))
+        .await
+        .unwrap();
+    assert_eq!(after["mp3_attention_count"], 0);
+    assert_eq!(after["dismissed"], 1);
+    // The helper stops mid-download (its process dies: no shutdown), then starts again.
+    drop(engine);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let runner2 = Arc::new(FakeRunner::default());
+    let engine = open(temp.path(), runner2.clone()).await;
+    until(&engine, "bbbbbbbbbbb", "saved").await;
+    assert_eq!(runner2.runs.lock().as_slice(), ["bbbbbbbbbbb"]);
+    let jobs = engine.request("mp3Jobs", json!({})).await.unwrap();
+    let b = jobs["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["video_id"] == "bbbbbbbbbbb")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        b["attempts"], 1,
+        "the interrupted attempt does not count against the retries"
+    );
+    assert_eq!(
+        engine.request("queueAttention", json!({})).await.unwrap()["mp3_attention_count"],
+        0,
+        "a removal survives a restart"
+    );
+    assert!(
+        !files(&dir).iter().any(|f| f.ends_with(".part")),
+        "no temporary file is left: {:?}",
+        files(&dir)
+    );
+    // Asked for again, a new failure shows again.
+    runner2
+        .steps
+        .lock()
+        .push_back(Step::Fail(Failure::permanent("This video is private.")));
+    engine
+        .request("mp3Submit", json!({"video_id":"aaaaaaaaaaa"}))
+        .await
+        .unwrap();
+    until(&engine, "aaaaaaaaaaa", "failed").await;
+    assert_eq!(
+        engine.request("queueAttention", json!({})).await.unwrap()["mp3_attention_count"],
+        1
+    );
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_removed_transcript_failure_leaves_the_list_and_the_counts_and_comes_back_when_asked_again()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let engine = open(temp.path(), Arc::new(FakeRunner::default())).await;
+    for video in ["aaaaaaaaaaa", "bbbbbbbbbbb"] {
+        engine
+            .request(
+                "submitJob",
+                json!({"url":format!("https://www.youtube.com/watch?v={video}")}),
+            )
+            .await
+            .unwrap();
+    }
+    let mut status = Value::Null;
+    for _ in 0..2000 {
+        status = engine.request("queueStatus", json!({})).await.unwrap();
+        if status["failed"] == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(status["attention_count"], 2, "{status}");
+    let first = status["attention"][0]["id"].as_str().unwrap().to_owned();
+    let after = engine
+        .request("dismissAttention", json!({"ids":[first.clone()]}))
+        .await
+        .unwrap();
+    assert_eq!(after["attention_count"], 1);
+    let status = engine.request("queueStatus", json!({})).await.unwrap();
+    assert_eq!(
+        (status["failed"].as_u64(), status["total"].as_u64()),
+        (Some(1), Some(1)),
+        "{status}"
+    );
+    // The two may be in different batches (the first failed before the second came): the batch never counts it either.
+    assert!(
+        status["batch_progress"]["failed"].as_u64() <= Some(1),
+        "{status}"
+    );
+    assert!(!status["batch_progress"].to_string().contains(&first));
+    // The transcript record is still there: nothing was deleted.
+    assert_eq!(
+        engine.request("getJob", json!({"id":first})).await.unwrap()["status"],
+        "failed"
+    );
+    // Clear all, then a restart: still hidden.
+    engine
+        .request("dismissAttention", json!({"all":true}))
+        .await
+        .unwrap();
+    engine.shutdown().await.unwrap();
+    let engine = open(temp.path(), Arc::new(FakeRunner::default())).await;
+    let status = engine.request("queueStatus", json!({})).await.unwrap();
+    assert_eq!(status["attention_count"], 0, "{status}");
+    // Asking for the video again works, and its new failure shows.
+    engine
+        .request(
+            "submitJob",
+            json!({"url":"https://www.youtube.com/watch?v=aaaaaaaaaaa"}),
+        )
+        .await
+        .unwrap();
+    let mut count = Value::Null;
+    for _ in 0..2000 {
+        count = engine.request("queueStatus", json!({})).await.unwrap()["attention_count"].clone();
+        if count == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        count,
+        1,
+        "{}",
+        engine.request("queueStatus", json!({})).await.unwrap()
+    );
+    engine.shutdown().await.unwrap();
+}
+
+/// FFmpeg from `SCRIBE_TEST_FFMPEG_DIR` or the PATH; without it this test says so and skips.
+fn ffmpeg_dir() -> Option<PathBuf> {
+    let found = std::env::var("SCRIBE_TEST_FFMPEG_DIR")
+        .ok()
+        .map(PathBuf::from)
+        .or_else(|| {
+            which::which("ffmpeg")
+                .ok()
+                .and_then(|p| p.parent().map(PathBuf::from))
+        });
+    if found.is_none() {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED (no FFmpeg): set SCRIBE_TEST_FFMPEG_DIR or put FFmpeg on PATH to run the real MP3 test."
+        );
+    }
+    found
+}
+fn run(program: &std::path::Path, args: &[&str]) {
+    let status = std::process::Command::new(program)
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "{program:?} {args:?}");
+}
+
+/// The real download path (`RealRunner`) with a local stand-in for yt-dlp (it serves synthetic audio and a cover, never
+/// the network) and the real FFmpeg: VBR V0 MP3, ID3 tags, the cover as an attached picture, a title full of path
+/// characters and emoji as a safe name, the same video twice side by side, and nothing temporary left behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_real_conversion_has_tags_a_cover_a_safe_name_and_never_overwrites() {
+    let Some(ff) = ffmpeg_dir() else { return };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let fixtures = root.join("fixtures");
+    std::fs::create_dir_all(&fixtures).unwrap();
+    let ffmpeg = ff.join("ffmpeg");
+    run(
+        &ffmpeg,
+        &[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=7",
+            "-c:a",
+            "aac",
+            fixtures.join("source.m4a").to_str().unwrap(),
+        ],
+    );
+    run(
+        &ffmpeg,
+        &[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=320x180",
+            "-frames:v",
+            "1",
+            fixtures.join("cover.png").to_str().unwrap(),
+        ],
+    );
+    let title = "Track / Remix: \"Live\" * ? 🎵 日本";
+    std::fs::write(fixtures.join("info.json"), json!({"id":"abcdefghijk","title":title,"duration":7,"uploader":"Synthetic Artist","upload_date":"20240115"}).to_string()).unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+for a in "$@"; do case "$a" in --dump-single-json) cat '{f}/info.json'; exit 0;; --load-info-json) mode=download;; esac; done
+if [ "$mode" = download ]; then
+  cp '{f}/source.m4a' "$PWD/source.m4a"; cp '{f}/cover.png' "$PWD/cover.png"
+  echo 'ytc-dl 512 1024 NA'; echo 'ytc-dl 1024 1024 NA'; echo "$PWD/source.m4a"; exit 0
+fi
+exit 3
+"#,
+        f = fixtures.display()
+    );
+    let tool = root.join(".venv/bin/yt-dlp");
+    std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
+    std::fs::write(&tool, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let config = settings(root);
+    config.write().ffmpeg_location = ff.to_string_lossy().into_owned();
+    let library = Arc::new(Library::open(&config.read().data_dir).unwrap());
+    let engine = Engine::open_with_runners(
+        config,
+        library,
+        Arc::new(FailingPipeline),
+        Arc::new(scribe_engine::mp3::RealRunner),
+        true,
+    )
+    .await
+    .unwrap();
+    let dir = folder(&engine, root).await;
+    engine
+        .request("mp3Submit", json!({"video_id":"abcdefghijk"}))
+        .await
+        .unwrap();
+    until(&engine, "abcdefghijk", "saved").await;
+    engine
+        .request("mp3Submit", json!({"video_id":"abcdefghijk","again":true}))
+        .await
+        .unwrap();
+    for _ in 0..2000 {
+        if files(&dir).len() == 2
+            && engine.request("mp3Jobs", json!({})).await.unwrap()["jobs"][0]["status"] == "saved"
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stem = "Track - Remix - 'Live' 🎵 日本";
+    assert_eq!(
+        files(&dir),
+        vec![format!("{stem} (2).mp3"), format!("{stem}.mp3")]
+    );
+    let probe = std::process::Command::new(ff.join("ffprobe"))
+        .args(["-v", "error", "-show_entries", "stream=codec_name,codec_type:stream_disposition=attached_pic:format=duration:format_tags=title,artist,date,comment", "-of", "json"])
+        .arg(dir.join(format!("{stem}.mp3")))
+        .output()
+        .unwrap();
+    let probe: Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let streams = probe["streams"].as_array().unwrap();
+    assert!(
+        streams
+            .iter()
+            .any(|s| s["codec_type"] == "audio" && s["codec_name"] == "mp3"),
+        "{probe}"
+    );
+    assert!(
+        streams
+            .iter()
+            .any(|s| s["codec_name"] == "mjpeg" && s["disposition"]["attached_pic"] == 1),
+        "the cover: {probe}"
+    );
+    let duration: f64 = probe["format"]["duration"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((duration - 7.).abs() < 0.5, "{duration}");
+    let tags = &probe["format"]["tags"];
+    assert_eq!(tags["title"], title);
+    assert_eq!(tags["artist"], "Synthetic Artist");
+    assert_eq!(tags["date"], "2024");
+    assert!(
+        !std::fs::read_dir(root.join("data/work"))
+            .unwrap()
+            .any(|_| true),
+        "temporary audio is gone"
+    );
+    engine.shutdown().await.unwrap();
+}
+
+/// A stand-in yt-dlp that only lists a playlist (never the network): `listing.json` beside it.
+fn lister(root: &std::path::Path, listing: &Value) {
+    std::fs::write(root.join("listing.json"), listing.to_string()).unwrap();
+    let tool = root.join(".venv/bin/yt-dlp");
+    std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
+    std::fs::write(&tool, format!("#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --no-playlist) echo 'no-playlist must not be passed' >&2; exit 3;; esac; done\ncat '{}'\n", root.join("listing.json").display())).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+fn listing(n: usize) -> Value {
+    let mut entries: Vec<Value> = (1..=n)
+        .map(|i| json!({"id":format!("v{i:010}"),"title":format!("Track {i}")}))
+        .collect();
+    entries[2] = json!({"id":"privatevid1","title":"[Private video]"});
+    if n > 7 {
+        entries[5] = json!({"id":"membersvid1","title":"Members","availability":"subscriber_only"});
+        entries[7] = json!({"id":"v0000000001","title":"Track 1 again"});
+    }
+    json!({"title":"Road trip: one/two","entries":entries})
+}
+async fn playlist_until(engine: &Engine, id: &str, done: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..20_000 {
+        let jobs = engine.request("mp3Jobs", json!({})).await.unwrap();
+        if let Some(p) = jobs["playlists"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == id)
+            && done(p)
+        {
+            return p.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!(
+        "playlist never got there: {}",
+        engine.request("mp3Jobs", json!({})).await.unwrap()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_playlist_lists_everything_skips_what_cannot_be_had_names_in_order_and_fills_in_only_what_is_missing()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    lister(temp.path(), &listing(12));
+    let runner = Arc::new(FakeRunner::default());
+    let engine = open(temp.path(), runner.clone()).await;
+    let music = folder(&engine, temp.path()).await;
+    let r = engine
+        .request(
+            "mp3PlaylistSubmit",
+            json!({"list_id":"PLabcdefghij0123","title":"Road trip: one/two"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["needs_folder"], true);
+    let default = PathBuf::from(r["default_folder"].as_str().unwrap());
+    assert_eq!(
+        default,
+        music.join("Road trip - one-two"),
+        "a subfolder named after the playlist, made ready"
+    );
+    assert!(default.is_dir());
+    let id = r["playlist"]["id"].as_str().unwrap().to_owned();
+    assert!(
+        r["playlist"].get("default_folder").is_none()
+            && !r["playlist"]
+                .to_string()
+                .contains(&*music.to_string_lossy()),
+        "no path in what the extension sees"
+    );
+    // Asked again while it is on its way: the same one.
+    let again = engine
+        .request("mp3PlaylistSubmit", json!({"list_id":"PLabcdefghij0123"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            again["playlist"]["id"].as_str(),
+            again["needs_folder"].as_bool()
+        ),
+        (Some(id.as_str()), Some(false))
+    );
+    engine
+        .request("mp3PlaylistFolder", json!({"id":id,"path":default}))
+        .await
+        .unwrap();
+    let p = playlist_until(&engine, &id, |p| p["status"] == "done").await;
+    assert_eq!(
+        (
+            p["total"].as_u64(),
+            p["done"].as_u64(),
+            p["skipped"].as_u64()
+        ),
+        (Some(12), Some(9), Some(3)),
+        "{p}"
+    );
+    let reasons: Vec<_> = p["skipped_items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["reason"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        reasons,
+        ["Private video", "Members only", "Already in this playlist"]
+    );
+    let names = files(&default);
+    assert_eq!(names.len(), 9);
+    assert_eq!(names[0], "01 - Song v0000000001 - 'live'.mp3");
+    assert_eq!(names[8], "12 - Song v0000000012 - 'live'.mp3");
+    let job = runner
+        .jobs
+        .lock()
+        .iter()
+        .find(|j| j["video_id"] == "v0000000012")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        (
+            job["album"].as_str(),
+            job["position"].as_u64(),
+            job["total"].as_u64()
+        ),
+        (Some("Road trip: one/two"), Some(12), Some(12))
+    );
+    let statuses = engine
+        .request(
+            "mp3Statuses",
+            json!({"video_ids":[],"list_ids":["PLabcdefghij0123"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(statuses["playlists"]["PLabcdefghij0123"]["done"], 9);
+    // Run again into the same folder after deleting two: only those two are downloaded.
+    std::fs::remove_file(default.join(&names[0])).unwrap();
+    std::fs::remove_file(default.join(&names[4])).unwrap();
+    let runs = runner.runs.lock().len();
+    let r = engine
+        .request(
+            "mp3PlaylistSubmit",
+            json!({"list_id":"PLabcdefghij0123","title":"Road trip: one/two"}),
+        )
+        .await
+        .unwrap();
+    let id2 = r["playlist"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(id2, id, "a new run");
+    engine
+        .request("mp3PlaylistFolder", json!({"id":id2,"path":default}))
+        .await
+        .unwrap();
+    let p = playlist_until(&engine, &id2, |p| p["status"] == "done").await;
+    assert_eq!(
+        (
+            p["done"].as_u64(),
+            p["already"].as_u64(),
+            p["saved"].as_u64()
+        ),
+        (Some(9), Some(7), Some(2)),
+        "{p}"
+    );
+    assert_eq!(runner.runs.lock().len() - runs, 2, "only what was missing");
+    assert_eq!(files(&default).len(), 9);
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_playlist_runs_two_at_once_and_stop_cancels_the_rest_but_keeps_finished_files() {
+    let temp = tempfile::tempdir().unwrap();
+    lister(temp.path(), &listing(10));
+    let runner = Arc::new(FakeRunner::default());
+    runner
+        .steps
+        .lock()
+        .extend([Step::Save, Step::Save, Step::Hang, Step::Hang, Step::Hang]);
+    let engine = open(temp.path(), runner.clone()).await;
+    let music = folder(&engine, temp.path()).await;
+    let r = engine
+        .request(
+            "mp3PlaylistSubmit",
+            json!({"list_id":"PLabcdefghij0123","title":"Stop me"}),
+        )
+        .await
+        .unwrap();
+    let id = r["playlist"]["id"].as_str().unwrap().to_owned();
+    let target = music.join("Stop me");
+    engine
+        .request("mp3PlaylistFolder", json!({"id":id,"path":target}))
+        .await
+        .unwrap();
+    playlist_until(&engine, &id, |p| p["saved"] == 2).await;
+    for _ in 0..2000 {
+        if runner.runs.lock().len() >= 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let jobs = engine.request("mp3Jobs", json!({})).await.unwrap();
+    let running = jobs["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|j| j["status"] == "downloading")
+        .count();
+    assert_eq!(running, 2, "two at once");
+    let stopped = engine
+        .request("mp3PlaylistStop", json!({"id":id}))
+        .await
+        .unwrap();
+    assert_eq!(stopped["status"], "stopped");
+    let p = playlist_until(&engine, &id, |p| p["left"] == 0).await;
+    assert_eq!(
+        (p["saved"].as_u64(), p["cancelled"].as_u64()),
+        (Some(2), Some(5)),
+        "{p}"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        runner.runs.lock().len(),
+        4,
+        "nothing more starts after Stop"
+    );
+    assert_eq!(
+        files(&target).len(),
+        2,
+        "finished files stay, nothing half-written"
+    );
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_playlist_dialog_stops_it_and_removes_the_empty_subfolder_and_a_failed_video_retries_in_place()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    lister(temp.path(), &listing(4));
+    let runner = Arc::new(FakeRunner::default());
+    let engine = open(temp.path(), runner.clone()).await;
+    let music = folder(&engine, temp.path()).await;
+    let r = engine
+        .request(
+            "mp3PlaylistSubmit",
+            json!({"list_id":"PLabcdefghij0123","title":"Never mind"}),
+        )
+        .await
+        .unwrap();
+    let id = r["playlist"]["id"].as_str().unwrap().to_owned();
+    assert!(music.join("Never mind").is_dir());
+    let p = engine
+        .request("mp3PlaylistFolder", json!({"id":id}))
+        .await
+        .unwrap();
+    assert_eq!(
+        (p["status"].as_str(), p["error"].as_str()),
+        (
+            Some("stopped"),
+            Some(scribe_engine::mp3::NO_PLAYLIST_FOLDER)
+        )
+    );
+    assert!(
+        !music.join("Never mind").exists(),
+        "the empty subfolder made for it is gone"
+    );
+    assert!(runner.runs.lock().is_empty());
+    // Another folder chosen: the one made for it goes, the downloads go to the chosen one.
+    // One video cannot be written (needs attention), one turns out private (skipped, with the reason), one saves.
+    runner.steps.lock().extend([
+        Step::Fail(Failure::permanent(
+            "The MP3 could not be written to its folder. Check that the folder exists and has free space.",
+        )),
+        Step::Fail(Failure::permanent("This video is private.")),
+        Step::Save,
+    ]);
+    let r = engine
+        .request(
+            "mp3PlaylistSubmit",
+            json!({"list_id":"PLabcdefghij0123","title":"Other"}),
+        )
+        .await
+        .unwrap();
+    let id = r["playlist"]["id"].as_str().unwrap().to_owned();
+    let elsewhere = temp.path().join("Elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    engine
+        .request("mp3PlaylistFolder", json!({"id":id,"path":elsewhere}))
+        .await
+        .unwrap();
+    assert!(!music.join("Other").exists());
+    let p = playlist_until(&engine, &id, |p| p["status"] == "done").await;
+    assert_eq!(
+        (
+            p["failed"].as_u64(),
+            p["saved"].as_u64(),
+            p["skipped"].as_u64()
+        ),
+        (Some(1), Some(1), Some(2)),
+        "{p}"
+    );
+    assert!(
+        p["skipped_items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["reason"] == "Private video" || s["reason"] == "This video is private.")
+            .count()
+            == 2,
+        "{p}"
+    );
+    let attention = engine.request("queueAttention", json!({})).await.unwrap();
+    assert_eq!(
+        attention["mp3_attention_count"], 1,
+        "a failed video needs attention"
+    );
+    let failed = attention["mp3_attention"][0]["video_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Retry: into the playlist's folder, with its number.
+    engine
+        .request("mp3Submit", json!({"video_id":failed,"again":true}))
+        .await
+        .unwrap();
+    let p = playlist_until(&engine, &id, |p| p["status"] == "done" && p["failed"] == 0).await;
+    assert_eq!(p["saved"], 2);
+    let names = files(&elsewhere.canonicalize().unwrap());
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(
+        names.iter().all(|n| n.len() > 5
+            && n[..2].bytes().all(|b| b.is_ascii_digit())
+            && &n[2..5] == " - "),
+        "{names:?}"
+    );
+    engine.shutdown().await.unwrap();
+}

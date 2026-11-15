@@ -1326,6 +1326,60 @@ patches only the temporary copy of the build (the helper's address, native messa
 `helper/` with the feature `loopback-speech` (never in a release) and runs it on a temp root and a free port, with a
 loopback Speech server. `YTC_TR_SPEED=1` prints first-card and hover timings.
 
+### MP3 downloads
+
+Owner request (15 Nov 2026): "just download the MP3 of videos … just MP3 without any AI, to the chosen folder". Same
+three homes as Transcripts, all Rust: `src/features/mp3.rs` (the MP3 chip and the watch page's MP3 button, inside the
+Cargo feature `transcribe`, so never on TV), `transcripts/src/mp3.rs` and `worker.rs` (the relay, the popup rows,
+Settings' MP3 folder section), `helper/crates/engine/src/mp3.rs` (the queue and the conversion; helper/README.md).
+
+**The gate.** `chrome.storage.local` `ytcMp3V1` `{on:true}`, written only by the worker: a paired helper whose `/health`
+lists the `mp3` capability turns it on (Settings' health check, or once per worker start a quiet public `/health` read
+for someone who already has Transcripts on, so an updated helper brings the buttons without opening Settings); a helper
+without it (2.0) turns it off. It needs no Azure key: someone with the helper and no key gets MP3 controls and no
+Transcript controls (the popup then shows only its MP3 section). Turn off Transcripts does not hold MP3: that switch
+exists because transcription spends the person's money, and an MP3 spends nothing. MP3 has its own switch instead
+(Settings, Turn off MP3 buttons: `mp3Off` in the worker's IndexedDB), enforced in the worker the same way: a tab's MP3
+request is refused while it holds. Forgetting the pairing, or the helper found removed (port down and native host not
+found), clears it too.
+
+**On a page.** With both on, a card's corner holds one group (`.tsg`): the MP3 chip, then the Transcript chip at the edge
+where it always was; alone, each takes the corner. The watch page's MP3 button follows the Transcript button, with
+Download again beside it once saved. States: MP3 (idle, on hover and focus) → Folder (the folder dialog is open) →
+Queued → the percent while downloading → Converting → saved (a check: click shows the file in Finder) → failed (the
+reason in the tooltip; click tries again). One batched `getMp3Statuses` per page render; while downloads run the worker
+reads `/mp3/jobs` each second (plus an alarm every 30 s) and pushes `tsm:{live,offline}`; idle there is no timer, no
+alarm, no message. The tab that asked says when its MP3 is saved or failed, or that the dialog was closed (the download
+is then cancelled, with that reason).
+
+**Whole playlists** (owner request, 15 Nov 2026: "download the whole playlist as MP3 files into a specific folder, each
+video one MP3"). A playlist page's heading row and the watch page's playlist panel have Download MP3s (not Watch later,
+Liked videos or a Mix: no end, or no account for yt-dlp). The helper lists the playlist itself with yt-dlp's flat listing
+(every continuation page, up to 5,000 videos) rather than from the page: the page holds only the first ~100 items, and the
+batch then outlives the tab. At the same time the folder dialog opens at the MP3 folder with a new subfolder named after
+the playlist already made (removed again if another folder is chosen or the dialog closed while it is empty). Each video
+becomes its own MP3 named `NN - Title.mp3` (zero-padded to the playlist's size so they sort in order), with the album
+set to the playlist and the track number to its place. Two downloads run at once (for single MP3s too). Private,
+removed, members-only, age-restricted, upcoming and repeated entries are skipped with the reason and never stop the
+batch; other failures go to "needs attention" with Retry, which retries into the same folder with the same number. Stop
+cancels the rest (temporary files removed, finished files kept). Running it again on the same folder skips every video
+whose MP3 is already there: each MP3 Redline writes names its source in its own ID3 tag (`TXXX` comment with the video's
+address), read by a small Rust reader that skips the cover, so no list of files is kept in the person's folder. The
+button counts "12 of 87" live (the worker's `tsm:` message carries `playlists`), the popup has one row per playlist with
+Stop, Folder and remove, and only the tab that asked says how it ended.
+
+**Old helper.** Every MP3 route of a 2.0 helper is a 404: the worker answers with "Update the helper: double-click Install
+Helper.command in Redline’s helper folder.", Settings shows it in the MP3 section, the cards stay quiet.
+
+### Removing "needs attention" items
+
+Each item in the popup's list has a remove control, and Clear all appears with two or more; failed MP3s have the same in
+their rows. The helper keeps the choice (`.data/attention-dismissed.json` for transcript jobs, `dismissed_at` on MP3
+jobs), so it survives a restart and a reopened popup: a removed item leaves the list and every count (the batch counts
+it like a cancelled one; the toolbar follows at once). Nothing is deleted and nothing is excluded: a transcript job is
+hidden only while it has not changed since, so asking for the video again (a new job) or a new save attempt shows a new
+failure again. A status write the helper is still retrying cannot be removed; it clears itself.
+
 ### One extension id, and moving to it
 
 Redline's manifest carries the `key` Scribe used, so the extension id is fixed and an installed helper pairs with no
@@ -1347,7 +1401,7 @@ records only, so it does not cover this.
 
 **The settings file.** Popup → Export all settings opens a small page in its own tab (a toolbar popup closes when a save
 dialog takes the focus, and its download with it), and it saves `redline-settings.json`: `{redlineSettings: 1, exportedAt,
-items}`, everything in `chrome.storage.local` except `pairingToken` and `ytcTranscriptsV1`. Settings → Import all settings
+items}`, everything in `chrome.storage.local` except `pairingToken`, `ytcTranscriptsV1` and `ytcMp3V1`. Settings → Import all settings
 reads such a file (or a plain object of keys, as a console dump gives). The values stay in JavaScript (`bridge::storage_export`,
 `TR.file_peek`, `TR.file_commit`): Rust sees only key names and kinds and decides by a fixed list which to write
 (`core::import_choice`), because a Deepgram key is among them and it never enters Wasm. A pairing token, the switch,
@@ -1396,7 +1450,7 @@ created. Importing twice is harmless (the second run merges into the same record
 
 | Piece | What it does |
 | --- | --- |
-| `transcripts/`, `helper/`, `src/features/transcribe.rs` | The optional Transcripts feature: see "Transcripts". |
+| `transcripts/`, `helper/`, `src/features/transcribe.rs`, `src/features/mp3.rs` | The optional Transcripts feature and its MP3 downloads: see "Transcripts" and "MP3 downloads". |
 | `manifest.json` | MV3; `key` (the fixed id, "Transcripts"); `storage` + `declarativeNetRequest` (+ `nativeMessaging`, `alarms` for Transcripts); host `https://www.youtube.com/*` (plus `*.googlevideo.com` for the player and `https://sponsor.ajay.app/*` for SponsorBlock; `https://api.deepgram.com/*` for voice search's key check); two `document_start` content scripts: the client (with exclusions) and native mode (`*yt-native=1*`: `native.css` + `content.js`). |
 | `native.css` | YouTube's own pages only: the old extension's hiding/theming rules (see "YouTube's own pages keep the client's setup"). |
 | `src/native/` | Native pages: `mod.rs` returns to the client when leaving the fallback video; `clean.rs` the cleanup logic (captions, keys, CC, promotions, Shorts switch). |

@@ -10543,7 +10543,10 @@ if (document.documentElement) ytcRun(); else new MutationObserver((_, o) => { if
     const saved = JSON.parse(fs.readFileSync(await file.path(), 'utf8'));
     assert.equal(saved.redlineSettings, 1);
     assert.equal(saved.items.ytcVoiceKeyV1, 'e2e-export-deepgram');
-    assert.deepEqual(Object.keys(saved.items).sort(), Object.keys(await sw.evaluate(() => chrome.storage.local.get(null))).sort(), 'everything');
+    // Everything but the pairing token and the two switches the worker sets (docs/architecture.md, "The settings file").
+    const SWITCHES = ['pairingToken', 'ytcTranscriptsV1', 'ytcMp3V1'];
+    assert.deepEqual(Object.keys(saved.items).sort(), Object.keys(await sw.evaluate(() => chrome.storage.local.get(null))).filter(k => !SWITCHES.includes(k)).sort(), 'everything');
+    for (const k of SWITCHES) assert.ok(!(k in saved.items), `never ${k}`);
     await tab.waitForFunction(() => /Saved/.test(document.querySelector('#popup-status').textContent));
     await tab.close(); await pop.close();
     await sw.evaluate(k => { if (k === undefined) return chrome.storage.local.remove('ytcVoiceKeyV1'); return chrome.storage.local.set({ ytcVoiceKeyV1: k }); }, before.ytcVoiceKeyV1);

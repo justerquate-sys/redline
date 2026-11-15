@@ -3,6 +3,10 @@
 use crate::parse::Video;
 
 pub const PREFIX: &str = "\u{0}";
+pub const MP3_PREFIX: &str = "\u{0}";
+pub fn on_mp3_live(_text: &str) {}
+pub fn playlist_slot(_title: &str) -> String { String::new() }
+pub fn playlist_panel_button(_out: &mut String, _list: &str, _title: &str) {}
 pub fn boot() {}
 pub fn on_storage(_key: &str, _json: &str) -> bool { false }
 pub fn on_storage_change(_key: &str, _json: &str) -> bool { false }

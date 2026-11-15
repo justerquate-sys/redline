@@ -195,6 +195,10 @@ pub fn on_extension_message(message: &str) -> String {
         features::transcribe::on_live(live);
         return String::new();
     }
+    if let Some(live) = message.strip_prefix(features::transcribe::MP3_PREFIX) {
+        features::transcribe::on_mp3_live(live);
+        return String::new();
+    }
     app::with_ret(|a| a.toolbar_message(message))
 }
 

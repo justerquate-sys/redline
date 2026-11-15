@@ -6,6 +6,7 @@ pub mod core;
 pub mod host;
 pub mod html;
 pub mod icon;
+pub mod mp3;
 pub mod plan;
 mod popup;
 mod reader;

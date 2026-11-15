@@ -6,7 +6,7 @@ members = ["crates/common", "crates/library", "crates/engine", "crates/helper"]
 default-members = ["crates/helper", "crates/common", "crates/library", "crates/engine"]
 
 [workspace.package]
-version = "2.0.1"
+version = "2.1.0"
 edition = "2024"
 rust-version = "1.99.1"
 

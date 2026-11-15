@@ -728,3 +728,136 @@ async fn helper_read_only_latency_benchmark() {
         json!({"scope":"In-process production router, isolated synthetic runtime files, no network or paid actions","results":results})
     );
 }
+
+#[tokio::test]
+async fn mp3_and_dismissal_routes_keep_their_contract_and_health_names_them() {
+    let f = fixture();
+    let (status, health) = call(&f.state, "GET", "/health", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(health["capabilities"], json!(["mp3", "attention_dismiss"]));
+    assert_eq!(health["version"], "2.1.0");
+    let video = "abcdefghijk";
+    for (method, path, body, action, input) in [
+        (
+            "GET",
+            "/mp3/settings".to_owned(),
+            None,
+            "mp3Settings",
+            json!({}),
+        ),
+        ("GET", "/mp3/jobs".to_owned(), None, "mp3Jobs", json!({})),
+        (
+            "POST",
+            "/mp3/jobs".to_owned(),
+            Some(json!({"video_id":video,"again":true})),
+            "mp3Submit",
+            json!({"video_id":video,"again":true}),
+        ),
+        (
+            "POST",
+            "/mp3/status".to_owned(),
+            Some(json!({"video_ids":[video]})),
+            "mp3Statuses",
+            json!({"video_ids":[video]}),
+        ),
+        (
+            "POST",
+            format!("/mp3/videos/{video}/cancel"),
+            None,
+            "mp3Cancel",
+            json!({"video_id":video}),
+        ),
+        (
+            "POST",
+            "/queue/attention/dismiss".to_owned(),
+            Some(json!({"all":true})),
+            "dismissAttention",
+            json!({"all":true}),
+        ),
+        (
+            "POST",
+            "/queue/attention/dismiss".to_owned(),
+            Some(json!({"ids":["a".repeat(32)]})),
+            "dismissAttention",
+            json!({"ids":["a".repeat(32)]}),
+        ),
+        (
+            "POST",
+            "/mp3/playlists".to_owned(),
+            Some(json!({"list_id":"PLabcdefghij0123","title":"Road trip"})),
+            "mp3PlaylistSubmit",
+            json!({"list_id":"PLabcdefghij0123","title":"Road trip"}),
+        ),
+        (
+            "POST",
+            format!("/mp3/playlists/{}/stop", "a".repeat(32)),
+            None,
+            "mp3PlaylistStop",
+            json!({"id":"a".repeat(32)}),
+        ),
+        (
+            "POST",
+            "/mp3/status".to_owned(),
+            Some(json!({"video_ids":[],"list_ids":["PLabcdefghij0123"]})),
+            "mp3Statuses",
+            json!({"video_ids":[],"list_ids":["PLabcdefghij0123"]}),
+        ),
+    ] {
+        let before = f.engine.calls.lock().len();
+        let (status, _) = call(&f.state, method, &path, body).await;
+        assert_eq!(status, 200, "{path}");
+        let calls = f.engine.calls.lock();
+        assert_eq!(calls.len(), before + 1, "{path}");
+        assert_eq!(calls[before], (action.to_owned(), input), "{path}");
+    }
+    // Wrong shapes never reach the engine: a bad id, extra fields, a path in place of an id, `all` not true.
+    for (path, body) in [
+        ("/mp3/jobs", json!({"video_id":"../../etc"})),
+        ("/mp3/jobs", json!({"video_id":video,"path":"/tmp"})),
+        ("/mp3/jobs", json!({"video_id":video,"again":"yes"})),
+        ("/mp3/status", json!({"video_ids":["short"]})),
+        ("/queue/attention/dismiss", json!({"all":false})),
+        ("/mp3/playlists", json!({"list_id":"short"})),
+        (
+            "/mp3/playlists",
+            json!({"list_id":"PLabcdefghij0123","folder":"/tmp"}),
+        ),
+        (
+            "/mp3/playlists",
+            json!({"list_id":"PLabcdefghij0123","title":"x".repeat(301)}),
+        ),
+        (
+            "/mp3/status",
+            json!({"video_ids":[],"list_ids":["../../etc/passwd!"]}),
+        ),
+        ("/queue/attention/dismiss", json!({"ids":["../x"]})),
+        ("/queue/attention/dismiss", json!({"ids":[]})),
+        (
+            "/queue/attention/dismiss",
+            json!({"ids":["a".repeat(32)],"path":"/x"}),
+        ),
+    ] {
+        let before = f.engine.calls.lock().len();
+        let (status, _) = call(&f.state, "POST", path, Some(body.clone())).await;
+        assert_eq!(status, 422, "{path} {body}");
+        assert_eq!(f.engine.calls.lock().len(), before, "{path} {body}");
+    }
+    assert_eq!(
+        call(&f.state, "POST", "/mp3/videos/bad/cancel", None)
+            .await
+            .0,
+        422
+    );
+    // Every MP3 route needs the pairing token, like the rest.
+    let (status, _) = raw_call(
+        &f.state,
+        "GET",
+        "/mp3/jobs",
+        String::new(),
+        "127.0.0.1:8765",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 401);
+}

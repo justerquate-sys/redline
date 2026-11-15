@@ -81,16 +81,26 @@ steps). `tests/live-*.cjs` talk to real YouTube or Deepgram: run them by hand, r
   - Controls in a YouTube page act only on trusted events: a page script's click does nothing (`mods` bit 128).
   - `chrome.storage.session` also holds `ytc:tr-session`, one marker with no data, so the toolbar can tell a new browser
     session from a worker waking up.
-  - `chrome.storage.local` gains `ytcTranscriptsV1` and `allZipExclusions:<root token>` (at most one list of folder names
+  - `chrome.storage.local` gains `ytcTranscriptsV1`, `ytcMp3V1` and `allZipExclusions:<root token>` (at most one list of folder names
     per save folder, bounded by the helper's 1,000). The worker's IndexedDB holds the pairing token, the toolbar's
-    lifecycle (counts and a batch id), when a page last asked the native host, whether the person turned the feature off,
-    and up to 200 channel-preview ownership records.
+    lifecycle (counts and a batch id), when a page last asked the native host, whether the person turned the feature off
+    (and MP3 buttons, `mp3Off`), and up to 200 channel-preview ownership records.
   - The settings file (popup → Export all settings, settings → Import all settings) holds everything in
     `chrome.storage.local` but the pairing token and the switch, so it holds the Deepgram key, and both pages say so. The
     values stay in JavaScript: Rust decides from key names and kinds only, and the key never enters Wasm. An import never
     replaces a Deepgram key or visitor id without asking, and its notice names them when they arrive.
   - Never on TV: compiled out of the bundle (`tests/check-tv-bundle.cjs` fails the build otherwise) and off at runtime
     in TV mode.
+  - **MP3 downloads** (owner request, 15 Nov 2026) are part of the same feature (`src/features/mp3.rs`,
+    `transcripts/src/mp3.rs`, `helper/crates/engine/src/mp3.rs`), with their own gate: `chrome.storage.local`
+    `ytcMp3V1` (`{on:true}`), written only by the worker when the paired helper's `/health` lists the `mp3`
+    capability, removed when it does not (an older helper), when the person turns MP3 buttons off (`mp3Off` in the
+    worker's IndexedDB, enforced in the worker like Turn off Transcripts), when the pairing is forgotten, or when the
+    helper is found removed. It needs no Azure key, and Turn off Transcripts does not hold it: an MP3 costs nothing.
+    Files go only to the MP3 folder the person chose; nothing is uploaded. Same rules otherwise: no request until set
+    up, one batched status message per page render, live stages only while downloads run, trusted clicks only, never on
+    TV, never in the settings file. Whole playlists are listed by the helper (yt-dlp), never sent from the page; a tab
+    learns only counts, never a folder's path.
   - `helper/` and `transcripts/` are public: `npm run check:public` scans them for personal paths, addresses, IPs and
     keys, and refuses a tracked `.env`, `.data` or `.venv`. Test fixtures stay synthetic.
 - **Home's "shown" signals** (owner decision, 3 Nov 2026): Redline's Home sends YouTube the same "shown" events its

@@ -89,6 +89,8 @@ struct T {
     clock: u64,
     /// It was on at some point in this page's life: a list set aside may still hold chips.
     ever_on: bool,
+    /// `clock` when the cards were last dressed for a new set of chips (a list set aside before that is dressed again).
+    dressed: u64,
 }
 
 thread_local! {
@@ -110,6 +112,11 @@ pub fn boot() {
     }
     bridge::storage_get(KEY);
     bridge::storage_watch(KEY);
+    super::mp3::boot();
+}
+
+pub(crate) fn flag_is_on(json_text: &str) -> bool {
+    is_on(json_text)
 }
 
 fn is_on(json_text: &str) -> bool {
@@ -118,6 +125,9 @@ fn is_on(json_text: &str) -> bool {
 
 /// chrome.storage answered; true when the key was ours.
 pub fn on_storage(key: &str, json_text: &str) -> bool {
+    if super::mp3::on_storage(key, json_text) {
+        return true;
+    }
     if key != KEY {
         return false;
     }
@@ -138,16 +148,52 @@ fn set_on(on: bool) {
     if on {
         with(|t| t.ever_on = true);
         // The first page may have painted before storage answered: dress what is there, without a re-render.
-        bridge::decorate(".c[data-v]", ".th", ".tsc", "data-v", &chip_template());
+        dress_cards();
         fill_watch();
         fill_channel();
         schedule_scan(1);
     } else {
-        bridge::remove_all(".tsc");
         bridge::remove(WATCH);
         bridge::remove(CHANNEL);
         with(|t| t.videos.clear());
+        dress_cards();
     }
+}
+
+/// The chips a card carries now, for `bridge::decorate`: the Transcript chip alone as before, or, with MP3 on, a group
+/// holding the MP3 chip and (when Transcripts is on too) the Transcript chip. (`""`: neither is on.)
+fn card_template() -> String {
+    let (tr, mp3) = (enabled(), super::mp3::on());
+    match (tr, mp3) {
+        (false, false) => String::new(),
+        (true, false) => chip_template(),
+        _ => format!("<span class=\"tsg\">{}{}</span>", super::mp3::chip_template(), if tr { chip_template() } else { String::new() }),
+    }
+}
+
+/// Dresses the cards on the page for the chips that are on now (a flag changed in this page's life): the old chips
+/// go, every card gets the current ones, and each is asked about again.
+pub(crate) fn dress_cards() {
+    if tv::on() {
+        return;
+    }
+    with(|t| {
+        t.clock += 1;
+        t.dressed = t.clock;
+        for v in t.videos.values_mut() {
+            v.asked = false;
+            v.shown.clear();
+        }
+    });
+    bridge::remove_all(".tsg,.tsc,.tsm");
+    let template = card_template();
+    if !template.is_empty() {
+        bridge::decorate(".c[data-v]", ".th", ".tsg,.tsc", "data-v", &template);
+    }
+    if enabled() {
+        schedule_scan(1);
+    }
+    super::mp3::ask_all();
 }
 
 // ------------------------------------------------------------ what a video shows
@@ -258,9 +304,23 @@ pub fn card_chip(out: &mut String, v: &Video) {
 }
 
 pub fn playlist_chip(out: &mut String, id: &str) {
-    if !enabled() || id.is_empty() {
+    if tv::on() || id.is_empty() {
         return;
     }
+    let mp3 = super::mp3::on();
+    if mp3 {
+        out.push_str("<span class=\"tsg\">");
+        super::mp3::chip(out, id);
+    }
+    if enabled() {
+        transcript_chip(out, id);
+    }
+    if mp3 {
+        out.push_str("</span>");
+    }
+}
+
+fn transcript_chip(out: &mut String, id: &str) {
     let l = look_of(id);
     out.push_str("<button type=\"button\" class=\"tsc\" data-act=\"tsc\" data-arg=\"");
     esc_into(out, id);
@@ -293,15 +353,15 @@ fn watch_markup(id: &str) -> String {
     s
 }
 
-/// The watch page's Transcript button, in the action row after Share and Save.
+/// The watch page's Transcript button, in the action row after Share and Save, then the MP3 button.
 pub fn watch_button(out: &mut String) {
-    if !enabled() {
-        return;
-    }
-    if let Some(id) = current_video() {
+    if enabled()
+        && let Some(id) = current_video()
+    {
         out.push_str(&watch_markup(&id));
         schedule_scan(120);
     }
+    super::mp3::watch_button(out);
 }
 
 fn fill_watch() {
@@ -316,6 +376,7 @@ fn fill_watch() {
 
 /// A new page is on screen: its cards are asked about once more, in one batch.
 pub fn page_changed() {
+    super::mp3::page_changed();
     if !enabled() {
         return;
     }
@@ -341,13 +402,21 @@ pub fn list_mark() -> u64 {
 /// it was away: what changed since `mark` is painted now, the feature may have been turned on or off, and every card is
 /// asked about again. (Not only a tab change: a sort's list comes back without a navigation.)
 pub fn list_back(mark: u64) {
-    if !enabled() {
-        if with(|t| t.ever_on) {
-            bridge::remove_all(".tsc");
+    super::mp3::ask_all();
+    if !enabled() && !super::mp3::on() {
+        if with(|t| t.ever_on) || super::mp3::ever_on() {
+            bridge::remove_all(".tsg,.tsc,.tsm");
         }
         return;
     }
-    bridge::decorate(".c[data-v]", ".th", ".tsc", "data-v", &chip_template());
+    // The chips that are on changed while it was away: its old ones go.
+    if with(|t| t.dressed > mark) {
+        bridge::remove_all(".tsg,.tsc,.tsm");
+    }
+    bridge::decorate(".c[data-v]", ".th", ".tsg,.tsc", "data-v", &card_template());
+    if !enabled() {
+        return;
+    }
     let listed = bridge::attr_list(".tsc[data-arg]", "data-arg");
     for id in listed.split('\n').filter(|s| is_video_id(s)) {
         let changed = with(|t| {
@@ -532,6 +601,20 @@ fn on_status(batch: Vec<(String, u64)>, reply: Option<&json::Value<'_>>) {
     }
 }
 
+pub const MP3_PREFIX: &str = super::mp3::PREFIX;
+/// A playlist page's heading: its Download MP3s (`""` while MP3 is off).
+pub fn playlist_slot(title: &str) -> String {
+    super::mp3::playlist_slot(title)
+}
+/// The watch page's playlist panel: its Download MP3s.
+pub fn playlist_panel_button(out: &mut String, list: &str, title: &str) {
+    super::mp3::panel_button(out, list, title);
+}
+/// The worker's live message about MP3 downloads.
+pub fn on_mp3_live(text: &str) {
+    super::mp3::on_live(text);
+}
+
 /// A live message from the worker: the unfinished jobs' stages, or that the helper stopped answering.
 pub fn on_live(text: &str) {
     if !enabled() {
@@ -575,7 +658,7 @@ pub fn on_live(text: &str) {
 
 // ------------------------------------------------------------ actions
 
-fn toast(message: &str) {
+pub(crate) fn toast(message: &str) {
     if !bridge::any(&format!("#{TOAST}")) {
         bridge::append("ytc", &format!("<div id=\"{TOAST}\" class=\"tsc-toast\" role=\"status\"></div>"));
     }
@@ -590,6 +673,9 @@ const UNTRUSTED: u32 = 128;
 
 /// A click on a chip (`tsc`), the watch button (`tsc-w`) or the channel controls (`tsc-…`).
 pub fn on_click(act: &str, arg: &str, mods: u32) -> bool {
+    if act.starts_with("tsm") {
+        return super::mp3::on_click(act, arg, mods);
+    }
     if !enabled() {
         return false;
     }
@@ -651,15 +737,16 @@ fn video_click(id: &str, watch_button: bool) {
     }
 }
 
-fn gone_message(error: &str) -> String {
+pub(crate) fn gone_message(error: &str, fallback: &str) -> String {
     if bridge::ext_gone() {
         "The extension was updated. Reload YouTube and try again.".into()
     } else if error.is_empty() {
-        "The transcript request could not finish. Try again.".into()
+        fallback.into()
     } else {
         error.to_owned()
     }
 }
+const FALLBACK: &str = "The transcript request could not finish. Try again.";
 
 fn settle(id: &str) {
     with(|t| {
@@ -678,6 +765,9 @@ fn action_failed(id: String, kind: Pending, error: String) {
 
 /// The worker answered a message.
 pub fn on_reply(id: u32, text: &str) {
+    if super::mp3::on_reply(id, text) {
+        return;
+    }
     let Some(reply) = with(|t| t.replies.iter().position(|(i, _)| *i == id).map(|at| t.replies.swap_remove(at).1)) else { return };
     let parsed = json::parse_str(text);
     let root = parsed.as_ref();
@@ -689,7 +779,7 @@ pub fn on_reply(id: u32, text: &str) {
         Reply::Status(batch) => on_status(batch, root),
         Reply::Plain => {
             if !ok {
-                toast(&gone_message(&error));
+                toast(&gone_message(&error, FALLBACK));
             }
         }
         Reply::Start(video) => {
@@ -750,7 +840,7 @@ pub fn on_reply(id: u32, text: &str) {
             if kind == Pending::Queueing {
                 with(|t| t.videos.entry(video.clone()).or_default().failed = true);
             }
-            toast(&gone_message(&original));
+            toast(&gone_message(&original, FALLBACK));
             settle(&video);
         }
         Reply::Channel(url) => channel_reply(&url, ok, data, &error),
@@ -764,6 +854,9 @@ fn ask_again(id: &str) {
 
 /// A timer fired; true when it was ours.
 pub fn on_timer(id: u32) -> bool {
+    if super::mp3::on_timer(id) {
+        return true;
+    }
     let (scan_due, toast_due, channel_due) = with(|t| {
         let scan_due = t.scan == Some(id);
         if scan_due {
@@ -922,7 +1015,7 @@ fn channel_reply(url: &str, ok: bool, data: Option<&json::Value<'_>>, error: &st
         }
     });
     if !ok {
-        toast(&gone_message(error));
+        toast(&gone_message(error, FALLBACK));
         return;
     }
     if channel_url().as_deref() == Some(url) && !channel_of_page(url, |c| c.closed) {

@@ -94,6 +94,8 @@ pub(crate) struct State {
 }
 pub(crate) struct Inner {
     pub settings: SharedSettings,
+    pub dismissals: crate::dismiss::Dismissals,
+    pub mp3: crate::mp3::Mp3,
     pub library: Arc<Library>,
     pub removals: RemovalRegistry,
     pub data: PathBuf,
@@ -124,6 +126,23 @@ impl Engine {
         settings: SharedSettings,
         library: Arc<Library>,
         pipeline: Arc<dyn PipelineRunner>,
+        test_pipeline: bool,
+    ) -> Result<Self> {
+        Self::open_with_runners(
+            settings,
+            library,
+            pipeline,
+            Arc::new(crate::mp3::RealRunner),
+            test_pipeline,
+        )
+        .await
+    }
+    /// Both runners injected: the transcript pipeline and the MP3 download (offline tests use stand-ins).
+    pub async fn open_with_runners(
+        settings: SharedSettings,
+        library: Arc<Library>,
+        pipeline: Arc<dyn PipelineRunner>,
+        mp3_runner: Arc<dyn crate::mp3::Mp3Runner>,
         test_pipeline: bool,
     ) -> Result<Self> {
         let configured_data = settings.read().data_dir.clone();
@@ -169,9 +188,13 @@ impl Engine {
             None => BTreeMap::new(),
         };
         let removals = RemovalRegistry::open(&data)?;
+        let dismissals = crate::dismiss::Dismissals::open(&data);
+        let mp3 = crate::mp3::Mp3::open(settings.clone(), &data, mp3_runner)?;
         let engine = Self {
             inner: Arc::new(Inner {
                 settings,
+                dismissals,
+                mp3,
                 library,
                 removals,
                 data: data.clone(),
@@ -1283,6 +1306,7 @@ impl Engine {
         for handle in handles {
             let _ = handle.await;
         }
+        self.inner.mp3.shutdown().await;
         let pending: Vec<_> = self
             .inner
             .state
@@ -1353,6 +1377,7 @@ impl Engine {
             "cancelVideo" => self.cancel_video(text(&input, "video_id")).await,
             "cancelQueue" => self.cancel_all().await,
             "cancelChannelPreview" => self.cancel_channel(text(&input, "id")).await,
+            action if action.starts_with("mp3") => self.inner.mp3.request(action, &input).await,
             "testConnection" => {
                 let settings = self.inner.settings.read().clone();
                 crate::pipeline::test_connection(&settings).await?;
@@ -1386,11 +1411,34 @@ impl Engine {
                 input.get("folder_id").map(|v| v.as_str().map(String::from)),
             ),
             "queueStatus" => self.queue_status(Some(10)),
-            "queueAttention" => {
-                let result = self.queue_status(None)?;
-                Ok(
-                    json!({"attention":result["attention"],"attention_count":result["attention_count"]}),
-                )
+            "queueAttention" => self.attention(),
+            "dismissAttention" => {
+                let ids: Vec<String> = if input["all"] == true {
+                    // Every transcript item listed now, except a pending status write (that one clears itself).
+                    let all = self.queue_status(None)?;
+                    all["attention"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|item| item["kind"] != "persistence")
+                        .filter_map(|item| item["id"].as_str().map(str::to_owned))
+                        .collect()
+                } else {
+                    strings(&input["ids"])
+                };
+                let transcripts: Vec<String> = ids
+                    .iter()
+                    .filter(|id| self.inner.state.read().jobs.contains_key(id.as_str()))
+                    .cloned()
+                    .collect();
+                let mut count = self.inner.dismissals.add(&transcripts)?;
+                // `all` is the transcript list's Clear all; failed MP3s are their own list and are named by id.
+                if input["all"] != true {
+                    count += self.inner.mp3.dismiss(Some(&ids));
+                }
+                let mut out = self.attention()?;
+                out["dismissed"] = json!(count);
+                Ok(out)
             }
             "videoStatuses" => self.video_statuses(&strings(&input["video_ids"])),
             "moveJobs" => Ok(
@@ -1455,6 +1503,15 @@ impl Engine {
             "revealVideo" => self.reveal_video(text(&input, "video_id")),
             _ => Err(Error::not_found("Unsupported engine action.")),
         }
+    }
+    /// Everything that needs attention: the transcript queue's list, then failed MP3 downloads (each without the ones
+    /// the person removed).
+    fn attention(&self) -> Result<Value> {
+        let result = self.queue_status(None)?;
+        let mp3 = self.inner.mp3.attention();
+        Ok(
+            json!({"attention":result["attention"],"attention_count":result["attention_count"],"mp3_attention":mp3,"mp3_attention_count":mp3.len()}),
+        )
     }
     fn reconcile_library_folders(&self) -> Result<()> {
         self.inner

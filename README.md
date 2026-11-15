@@ -82,6 +82,18 @@ TXT, Markdown or JSON files in a folder you choose, in a library you can read, c
 To set it up: install the helper, then open Redline's toolbar popup and choose **Transcripts: Set up**. Settings has a
 **Turn off Transcripts** switch whenever you want the controls gone.
 
+- **MP3 downloads need only the helper, not Azure.** With the helper installed, each video card and video page also
+  gets an MP3 control: the best audio YouTube offers, converted on your computer (LAME VBR V0, about 245 kbit/s) with
+  the title, channel and cover as ID3 tags, saved into an MP3 folder you choose (Settings, MP3 folder; the first MP3 you
+  ask for opens the folder dialog). Nothing is uploaded, nothing is billed. A file never replaces another one
+  ("Title (2).mp3"). Blips are retried by themselves; a private, members-only or removed video says so. Settings has
+  **Turn off MP3 buttons**, separate from Transcripts' switch.
+- **Whole playlists as MP3s.** On a playlist page (or the playlist beside a video) choose **Download MP3s**: pick the
+  folder (a new one named after the playlist is ready in your MP3 folder), and every video becomes `01 - Title.mp3`,
+  `02 - …`, tagged with the playlist as the album and its place as the track. Two at a time, "12 of 87" live, Stop keeps
+  what is done, and running it again only fetches what is missing.
+- **Needs attention is yours to clear.** Each item in the toolbar popup's list has a remove control, and Clear all
+  removes the rest. Removing never deletes a transcript or a file, and asking for that video again works as before.
 - **A channel's All videos queues everything in one click.** Each video it finds joins the queue, the panel counts them
   as it goes, and your Azure resource bills each one. Past year and Cancel discovery are right beside it; what is already
   queued keeps going until you press Stop all.
@@ -251,7 +263,7 @@ It talks only to these services:
 | **Deepgram** (`api.deepgram.com`) | Only while you dictate a voice search, and only if you saved a key | Your microphone audio for that search and your key. The key never enters the YouTube page. |
 | **Google sign-in** (`oauth2.googleapis.com`), TV app only | While the sign-in code is shown, and to refresh or revoke the TV's access | YouTube's TV device sign-in. The tokens stay on the TV, sealed with the Android Keystore. |
 | **Your Azure Speech resource**, through the local helper | Only if you set up Transcripts, and only while a video you asked for is transcribing (or you press Test connection) | That video's audio. The key stays in the helper's settings on your computer. |
-| **YouTube, from the helper** (yt-dlp, on your computer) | Only if you set up Transcripts, and only for videos and channels you queue | Requests for that video's details and audio, or the channel's list, from your computer's address. Nothing about you beyond that, unless you turn on the next row. |
+| **YouTube, from the helper** (yt-dlp, on your computer) | Only if you installed the helper, and only for videos and channels you queue for a transcript or an MP3 | Requests for that video's details and audio, or the channel's list, from your computer's address. Nothing about you beyond that, unless you turn on the next row. |
 | **Your Brave login, read by the helper** | Only if you turn on *Use my Brave login for YouTube downloads* in settings; off by default | The helper reads Brave's YouTube cookies on your computer and hands them to yt-dlp for its YouTube requests. They go to YouTube, never to Azure or anywhere else. |
 | **GitHub** (`api.github.com`, release downloads), TV app only | At launch and every 6 hours, sooner after a failed check | A request for this repository's releases and, when there is a newer one, its files. Nothing about you. |
 

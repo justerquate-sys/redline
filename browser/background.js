@@ -25,7 +25,7 @@ function tr() {
   return trCore;
 }
 function trStartup() {
-  chrome.storage.local.get('ytcTranscriptsV1').then(o => { if (o.ytcTranscriptsV1) tr().then(c => c.on_startup()); }).catch(() => {});
+  chrome.storage.local.get(['ytcTranscriptsV1', 'ytcMp3V1']).then(o => { if (o.ytcTranscriptsV1 || o.ytcMp3V1) tr().then(c => c.on_startup()); }).catch(() => {});
 }
 chrome.runtime.onMessage.addListener((m, sender, respond) => {
   if (!m || typeof m.action !== 'string') return false;
@@ -34,7 +34,7 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
     .then(text => respond(JSON.parse(text)), () => respond({ ok: false, error: 'Transcripts could not start. Reload the extension.' }));
   return true;
 });
-chrome.alarms.onAlarm.addListener(a => { if (a.name === 'ytc-transcripts-status') tr().then(c => c.on_alarm()).catch(() => {}); });
+chrome.alarms.onAlarm.addListener(a => { if (a.name === 'ytc-transcripts-status' || a.name === 'ytc-mp3-status') tr().then(c => c.on_alarm()).catch(() => {}); });
 // A token an older install kept in chrome.storage.local moves out of content scripts' reach.
 function trAdopt() {
   return chrome.storage.local.get('pairingToken').then(o => {

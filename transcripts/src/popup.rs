@@ -3,6 +3,7 @@
 //! library. `src/popup.rs` in the client decides whether this runs at all.
 
 use crate::core;
+use crate::mp3;
 use crate::html::{self, esc, icon};
 use crate::host;
 use crate::ui::{self, disable, num, plural, put, send, set, show};
@@ -61,6 +62,12 @@ struct P {
     unresolved: Vec<String>,
     zip_view: bool,
     in_flight: HashMap<&'static str, bool>,
+    /// Which section this is: the whole Transcripts section, or only MP3 (a helper without Azure).
+    full: bool,
+    mp3_on: bool,
+    mp3_jobs: Option<Value>,
+    /// Items removed from "needs attention" here, hidden at once while the helper confirms.
+    hidden: HashSet<String>,
 }
 
 thread_local! {
@@ -74,19 +81,125 @@ fn text<'a>(v: &'a Value, k: &str) -> &'a str {
 }
 
 pub fn boot() {
-    host::html("popup-tr", &shell());
-    refresh();
+    spawn_local(async {
+        let flags = send("getSettings", json!({})).await.unwrap_or(Value::Null);
+        let (full, mp3_on) = (flags["on"] == true || flags["mp3_on"] != true, flags["mp3_on"] == true);
+        with(|p| {
+            p.full = full;
+            p.mp3_on = mp3_on;
+        });
+        host::html("popup-tr", &if full { shell() } else { mp3_shell() });
+        refresh();
+    });
+}
+
+/// Someone with the helper but no Azure: only the MP3 downloads.
+fn mp3_shell() -> String {
+    format!(
+        r##"<div class="ptr-head"><b>MP3</b><span class="ptr-tools"><button type="button" id="settings" class="ptr-i" data-tx="settings" aria-label="Transcripts settings" title="Settings">{i_settings}</button><button type="button" id="mp3-folder" class="ptr-link" data-tx="mp3-folder" title="Show the MP3 folder in Finder">Folder</button></span></div>{card}"##,
+        i_settings = icon(html::I_SETTINGS),
+        card = mp3_card(),
+    )
+}
+
+fn mp3_card() -> &'static str {
+    r##"<section id="mp3-card" class="ptr-queue" aria-label="MP3 downloads" hidden><div class="ptr-line"><b class="ptr-cap">MP3</b><span class="ptr-tools"><button type="button" id="mp3-clear" class="ptr-link" data-tx="mp3-clear" hidden>Clear all</button><span id="mp3-summary" class="ptr-sub" role="status"></span></span></div><div id="mp3-rows" class="ptr-mp3s"></div><p id="mp3-empty" class="ptr-sub" hidden>Nothing downloading. Point at a video and choose MP3.</p><div id="mp3-notice" class="tx-notice" role="status" hidden></div></section>"##
+}
+
+/// The MP3 downloads running and the failures not removed, compact. In the whole section it shows only when there is
+/// one; alone it always shows (with a line when empty).
+fn render_mp3() {
+    let (jobs, full, hidden) = with(|p| (p.mp3_jobs.clone(), p.full, p.hidden.clone()));
+    let Some(mut jobs) = jobs else {
+        show("mp3-card", !full);
+        return;
+    };
+    for key in ["jobs", "playlists"] {
+        for job in jobs[key].as_array_mut().into_iter().flatten() {
+            if hidden.contains(text(job, "id")) {
+                job["dismissed"] = json!(true);
+            }
+        }
+    }
+    let lists = jobs["playlists"].as_array().map_or(0, |a| a.iter().filter(|p| p["dismissed"] != true).take(3).count());
+    let (rows, running, failed) = mp3::rows(&jobs, 6);
+    show("mp3-card", !full || running + failed + lists > 0);
+    show("mp3-empty", running + failed + lists == 0);
+    show("mp3-clear", failed > 1);
+    let summary = match (running, failed) {
+        (0, 0) => String::new(),
+        (r, 0) => format!("{} downloading", host::number(r as f64)),
+        (0, f) => format!("{} failed", host::number(f as f64)),
+        (r, f) => format!("{} downloading, {} failed", host::number(r as f64), host::number(f as f64)),
+    };
+    host::text("mp3-summary", &summary);
+    put("mp3-rows", &rows);
+}
+
+/// Removes items from "needs attention" for good (the helper keeps the choice). They vanish here at once; the counts
+/// follow from the helper's answer a moment later, and a failure brings them back with the reason.
+fn dismiss(ids: Vec<String>, all: bool, notice_id: &'static str) {
+    if ids.is_empty() {
+        return;
+    }
+    with(|p| p.hidden.extend(ids.iter().cloned()));
+    render();
+    spawn_local(async move {
+        let message = if all { json!({"all":true}) } else { json!({"ids":ids}) };
+        match send("dismissAttention", message).await {
+            Ok(_) => {
+                with(|p| p.queue_rev += 1);
+                let (queue, jobs) = (send("getQueueStatus", json!({})).await, if with(|p| p.mp3_on) { send("getMp3Jobs", json!({})).await.ok() } else { None });
+                with(|p| {
+                    if let Ok(v) = queue
+                        && v["total"].as_f64().is_some()
+                    {
+                        p.snapshot = Some(v);
+                        p.unavailable = false;
+                    }
+                    if jobs.is_some() {
+                        p.mp3_jobs = jobs;
+                    }
+                    p.hidden.retain(|id| !ids.contains(id));
+                });
+            }
+            Err(e) => {
+                with(|p| p.hidden.retain(|id| !ids.contains(id)));
+                ui::notice(notice_id, &e, "error");
+            }
+        }
+        render();
+    });
+}
+
+fn listed_issues() -> Vec<Value> {
+    with(|p| p.snapshot.as_ref().and_then(|s| s["attention"].as_array()).map(|a| a.iter().filter(|i| !text(i, "id").is_empty() && !matches!(text(i, "kind"), "cancelled" | "removed") && !p.hidden.contains(text(i, "id"))).take(10).cloned().collect()).unwrap_or_default())
+}
+
+fn mp3_act(action: &'static str, video: String) {
+    spawn_local(async move {
+        match send(action, json!({"videoId":video})).await {
+            Ok(_) => {
+                if let Ok(jobs) = send("getMp3Jobs", json!({})).await {
+                    with(|p| p.mp3_jobs = Some(jobs));
+                }
+            }
+            Err(e) => ui::notice("mp3-notice", &e, "error"),
+        }
+        render();
+    });
 }
 
 fn shell() -> String {
     format!(
         r##"<div class="ptr-head"><b>Transcripts</b><span class="ptr-tools"><button type="button" id="settings" class="ptr-i" data-tx="settings" aria-label="Transcripts settings" title="Settings">{i_settings}</button><button type="button" id="library" class="ptr-link" data-tx="library" title="Read, copy and save your transcripts">Library</button></span></div>
-<div id="ptr-main"><section id="queue-card" class="ptr-queue" aria-label="Current batch"><div class="ptr-line"><span class="ptr-left"><b id="queue-headline">–</b> <span id="queue-headline-label">checking queue</span></span><span id="connection-label" class="ptr-sub">Checking</span></div><div id="queue-progress" class="tx-bar" role="progressbar" aria-label="Saved transcripts in the current batch" aria-valuemin="0"><span data-segment="saved"></span><span data-segment="failed"></span><span data-segment="remaining"></span></div><div class="ptr-line"><span id="queue-stage" role="status">Connecting</span><span class="ptr-num"><span id="queue-summary"></span> <span id="queue-percent"></span></span></div><div class="ptr-line"><span id="queue-counts" class="ptr-sub"></span><button type="button" id="queue-stop" class="ptr-link" data-tx="stop" title="Stop channel discovery and all unfinished transcriptions. Saved files stay" hidden>Stop all</button></div><div id="queue-attention" class="ptr-line" hidden><span id="queue-issues" class="ptr-err"></span><button type="button" id="queue-view" class="ptr-link" data-tx="view-issues" hidden></button></div><div id="queue-errors" class="ptr-errors" tabindex="0" aria-label="Videos needing attention" hidden></div><button type="button" id="queue-retry" class="ptr-link" data-tx="retry" hidden>Retry connection</button></section>
+<div id="ptr-main"><section id="queue-card" class="ptr-queue" aria-label="Current batch"><div class="ptr-line"><span class="ptr-left"><b id="queue-headline">–</b> <span id="queue-headline-label">checking queue</span></span><span id="connection-label" class="ptr-sub">Checking</span></div><div id="queue-progress" class="tx-bar" role="progressbar" aria-label="Saved transcripts in the current batch" aria-valuemin="0"><span data-segment="saved"></span><span data-segment="failed"></span><span data-segment="remaining"></span></div><div class="ptr-line"><span id="queue-stage" role="status">Connecting</span><span class="ptr-num"><span id="queue-summary"></span> <span id="queue-percent"></span></span></div><div class="ptr-line"><span id="queue-counts" class="ptr-sub"></span><button type="button" id="queue-stop" class="ptr-link" data-tx="stop" title="Stop channel discovery and all unfinished transcriptions. Saved files stay" hidden>Stop all</button></div><div id="queue-attention" class="ptr-line" hidden><span id="queue-issues" class="ptr-err"></span><button type="button" id="queue-view" class="ptr-link" data-tx="view-issues" hidden></button></div><div id="queue-clear-line" class="ptr-line" hidden><span></span><button type="button" id="queue-clear" class="ptr-link" data-tx="dismiss-all" title="Remove every item from this list. Transcripts and files stay">Clear all</button></div><div id="queue-errors" class="ptr-errors" tabindex="0" aria-label="Videos needing attention" hidden></div><button type="button" id="queue-retry" class="ptr-link" data-tx="retry" hidden>Retry connection</button></section>{mp3}
 <section id="folder-picker" aria-label="Save folder"><p id="destination" class="ptr-sub" hidden></p><div id="folder-choices" class="ptr-folders" role="group" aria-label="Choose a folder" tabindex="0" data-tx-scroll="folders"></div><span id="copy-status" class="ptr-sr" role="status" aria-live="polite"></span><form id="folder-create" class="ptr-new" data-tx-submit="create"><input id="folder-name" type="text" maxlength="80" placeholder="New folder" aria-label="New folder name" required disabled><button type="submit" id="create-folder" class="ptr-i" aria-label="Create folder" title="Create folder" disabled>{i_plus}</button></form></section>
 <div id="notice" class="tx-notice" role="status" hidden></div></div>
 <section id="zip-view" aria-labelledby="zip-title" hidden><div class="ptr-line"><b id="zip-title">Folders in All</b><span id="zip-summary" class="ptr-num" role="status"></span></div><p class="ptr-sub">Files directly in the save folder are always included.</p><div class="ptr-line ptr-gap"><span><button type="button" id="zip-all" class="ptr-link" data-tx="zip-all">All</button> <button type="button" id="zip-none" class="ptr-link" data-tx="zip-none">None</button> <button type="button" id="zip-retry" class="ptr-link" data-tx="zip-retry" hidden>Retry</button></span><button type="button" id="zip-done" class="ptr-link" data-tx="zip-done">Done</button></div><div id="zip-choices" class="ptr-folders" role="group" aria-label="Folders included in All" tabindex="0"></div><p id="zip-empty" class="ptr-sub" hidden>No subfolders</p><div id="zip-notice" class="tx-notice" role="status" hidden></div></section>"##,
         i_settings = icon(html::I_SETTINGS),
         i_plus = icon(html::I_PLUS),
+        mp3 = mp3_card(),
     )
 }
 
@@ -95,7 +208,19 @@ fn notice(message: &str) {
 }
 
 fn view() -> Value {
-    with(|p| core::queue_state(p.snapshot.as_ref().unwrap_or(&Value::Null), p.unavailable))
+    with(|p| {
+        let mut state = core::queue_state(p.snapshot.as_ref().unwrap_or(&Value::Null), p.unavailable);
+        // Removed here a moment ago: out of the count at once, before the helper's new counts arrive.
+        let hidden = p.snapshot.as_ref().and_then(|s| s["attention"].as_array()).map_or(0, |a| a.iter().filter(|i| p.hidden.contains(text(i, "id"))).count());
+        if hidden > 0 {
+            let n = (num(&state["issues"]) - hidden as f64).max(0.);
+            state["issues"] = json!(n);
+            if n == 0. && state["kind"] == "attention" {
+                state["kind"] = json!(if state["settled"] == true { "settled" } else { "unknown" });
+            }
+        }
+        state
+    })
 }
 
 fn root_folder_issue() -> bool {
@@ -103,10 +228,10 @@ fn root_folder_issue() -> bool {
 }
 
 fn render_attention(state: &Value) {
-    let (folder_unavailable, stats_unavailable, issues) = with(|p| {
+    let issues = listed_issues();
+    let (folder_unavailable, stats_unavailable) = with(|p| {
         let root = p.stats.get("");
-        let issues: Vec<Value> = p.snapshot.as_ref().and_then(|s| s["attention"].as_array()).map(|a| a.iter().filter(|i| !text(i, "id").is_empty() && !matches!(text(i, "kind"), "cancelled" | "removed")).take(10).cloned().collect()).unwrap_or_default();
-        (root.and_then(|r| r.data.as_ref()).is_some_and(|d| d["destination_selected"] == true && d["destination_available"] == false), root.is_some_and(|r| r.error.is_some()), issues)
+        (root.and_then(|r| r.data.as_ref()).is_some_and(|d| d["destination_selected"] == true && d["destination_available"] == false), root.is_some_and(|r| r.error.is_some()))
     });
     let n = num(&state["issues"]);
     let available: &[Value] = if n > 0. { &issues } else { &[] };
@@ -118,17 +243,26 @@ fn render_attention(state: &Value) {
     show("queue-view", folder || more);
     host::text("queue-view", if more { "View all" } else { "Settings" });
     show("queue-errors", !available.is_empty());
+    let removable = available.iter().filter(|i| text(i, "kind") != "persistence").count();
+    show("queue-clear-line", removable > 1);
     let mut h = String::new();
     for issue in available {
         let (title, message) = (text(issue, "title"), text(issue, "message"));
         let title = if title.is_empty() { "Untitled video" } else { title };
         let message = if message.is_empty() { "Open this video to review the issue." } else { message };
-        h.push_str(&format!("<button type=\"button\" class=\"ptr-error\" data-tx=\"issue\" data-arg=\"{id}\" title=\"{m}\" aria-label=\"Open details for {t}: {m}\"><b>{t}</b><small>{m}</small></button>", id = esc(text(issue, "id")), t = esc(title), m = esc(message)));
+        let id = esc(text(issue, "id"));
+        // A status write the helper is still retrying clears itself; it cannot be removed.
+        let remove = if text(issue, "kind") == "persistence" { String::new() } else { format!("<button type=\"button\" class=\"ptr-x\" data-tx=\"dismiss\" data-arg=\"{id}\" title=\"Remove from this list\" aria-label=\"Remove {t} from this list\">{x}</button>", t = esc(title), x = icon(html::I_CLOSE)) };
+        h.push_str(&format!("<div class=\"ptr-erow\" data-k=\"{id}\"><button type=\"button\" class=\"ptr-error\" data-tx=\"issue\" data-arg=\"{id}\" title=\"{m}\" aria-label=\"Open details for {t}: {m}\"><b>{t}</b><small>{m}</small></button>{remove}</div>", t = esc(title), m = esc(message)));
     }
     put("queue-errors", &h);
 }
 
 fn render() {
+    render_mp3();
+    if !with(|p| p.full) {
+        return;
+    }
     let state = view();
     let g = |k: &str| num(&state[k]);
     let kind = state["kind"].as_str().unwrap_or("loading").to_owned();
@@ -848,6 +982,16 @@ fn refresh() {
     if host::hidden() {
         return;
     }
+    if with(|p| p.mp3_on) {
+        resource("mp3", "getMp3Jobs", |r, _| match r {
+            Ok(v) => with(|p| p.mp3_jobs = Some(v)),
+            Err(e) => ui::notice("mp3-notice", &e, "error"),
+        });
+    }
+    if !with(|p| p.full) {
+        host::later("refresh", 2000.);
+        return;
+    }
     resource("queue", "getQueueStatus", |r, _| match r {
         Ok(v) if v["total"].as_f64().is_some() => with(|p| {
             p.snapshot = Some(v);
@@ -921,6 +1065,45 @@ pub fn on_event(kind: &str, name: &str, arg: &str, value: &str) {
             });
         }
         ("click", "retry") => refresh(),
+        ("click", "dismiss") => dismiss(vec![arg.to_owned()], false, "notice"),
+        ("click", "dismiss-all") => {
+            let ids: Vec<String> = listed_issues().iter().filter(|i| text(i, "kind") != "persistence").map(|i| text(i, "id").to_owned()).collect();
+            dismiss(ids, true, "notice");
+        }
+        ("click", "mp3-dismiss") => dismiss(vec![arg.to_owned()], false, "mp3-notice"),
+        ("click", "mp3-clear") => {
+            let ids: Vec<String> = with(|p| p.mp3_jobs.as_ref().and_then(|j| j["jobs"].as_array()).map(|a| a.iter().filter(|j| text(j, "status") == "failed" && j["dismissed"] != true).map(|j| text(j, "id").to_owned()).collect()).unwrap_or_default());
+            dismiss(ids, false, "mp3-notice");
+        }
+        ("click", "mp3-retry") => mp3_act("startMp3", arg.to_owned()),
+        ("click", "pl-stop") => {
+            let id = arg.to_owned();
+            spawn_local(async move {
+                match send("stopMp3Playlist", json!({"id":id})).await {
+                    Ok(_) => {
+                        if let Ok(jobs) = send("getMp3Jobs", json!({})).await {
+                            with(|p| p.mp3_jobs = Some(jobs));
+                        }
+                    }
+                    Err(e) => ui::notice("mp3-notice", &e, "error"),
+                }
+                render();
+            });
+        }
+        ("click", "pl-folder") => {
+            let id = arg.to_owned();
+            spawn_local(async move {
+                if let Err(e) = send("revealMp3Playlist", json!({"id":id})).await {
+                    ui::notice("mp3-notice", &e, "error");
+                }
+            });
+        }
+        ("click", "mp3-cancel") => mp3_act("cancelMp3", arg.to_owned()),
+        ("click", "mp3-folder") => spawn_local(async {
+            if let Err(e) = send("revealMp3Folder", json!({})).await {
+                ui::notice("mp3-notice", &e, "error");
+            }
+        }),
         ("click", "choose") => choose_folder(arg.to_owned()),
         ("click", "browse") => browse_folder(arg.to_owned(), folder_name(arg)),
         ("click", "copy") => copy_folder(arg.to_owned(), folder_name(arg)),

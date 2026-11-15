@@ -1106,6 +1106,18 @@ impl Engine {
         let active_id = state.active_id.clone();
         let pending_exports = state.pending_exports.clone();
         drop(state);
+        // Removed from "needs attention" by the person: out of the list and out of the counts, as if it had left the
+        // batch. It comes back only when the job changes again (a new request, a new save attempt).
+        selected.retain(|_, entry| {
+            let (rank, job) = (&entry.0, entry.1);
+            let saving = job["export_pending"] == true
+                && (active_id.as_deref() == Some(text(job, "id"))
+                    || pending_exports.iter().any(|id| id == text(job, "id")));
+            let attention = rank.0 == 0
+                || text(job, "status") == "failed"
+                || (text(job, "status") == "completed" && rank.0 == 3 && !saving);
+            !(attention && job["persistence_pending"] != true && self.inner.dismissals.hidden(job))
+        });
         let discovering = previews
             .iter()
             .filter(|p| {

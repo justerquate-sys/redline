@@ -1515,9 +1515,326 @@ async function steps({ step, ctx, sw, mock, incidents, HOME, CT_SKY }) {
   });
 
   // ---- TV.
+  // ---- MP3 downloads (helper 2.1) and removing "needs attention" items.
+  const flag = k => worker(key => chrome.storage.local.get(key).then(o => o[key] ?? null), k);
+  const UPDATE = /Update the helper: double-click Install Helper\.command in Redline’s helper folder\./;
+  const mp3Of = id => `.tsm[data-arg="${id}"]`;
+  const toast = p => p.locator('#ytc-tsc-toast').textContent();
+  await step('mp3: a helper without Azure brings MP3 buttons and no transcript buttons; an older helper brings none and Settings says to update it', async () => {
+    mock.reset();
+    await disable();
+    await worker(() => chrome.storage.local.remove('ytcMp3V1'));
+    let s = await open(ext('settings.html'));
+    await s.waitForFunction(re => new RegExp(re).test(document.querySelector('#mp3-notice')?.textContent || ''), UPDATE.source, { timeout: 10000 });
+    assert.equal(await s.locator('#mp3-status').textContent(), 'Update needed');
+    assert.equal(await flag('ytcMp3V1'), null, 'an older helper: no MP3 controls');
+    await s.close();
+    mock.state.mp3Capable = true;
+    s = await open(ext('settings.html'));
+    await waitFor(() => flag('ytcMp3V1'), 'the MP3 flag', 10000);
+    assert.equal(await flag('ytcTranscriptsV1'), null, 'no Azure key: no Transcripts');
+    await s.waitForFunction(() => document.querySelector('#mp3-status')?.textContent === 'Choose a folder', null, { timeout: 8000 });
+    assert.equal(await s.locator('#mp3-off').isVisible(), true);
+    await shot(s, 'settings-mp3');
+    await s.close();
+    mock.log.length = 0;
+    const p = await home();
+    await p.waitForSelector('#ytc-list .c[data-v] .tsm');
+    assert.equal(await p.locator('.tsc,.tsc-w').count(), 0, 'no transcript controls');
+    const card = '#ytc-list .c[data-v]:has(.th b):not(:has(.lv))';
+    const chip = `${card} .tsm`;
+    assert.equal(await p.locator('#ytc-list .c[data-v]:not(:has(.tsm))').count(), await p.locator('#ytc-list .c[data-v]:has(.chc)').count(), 'every video card');
+    assert.equal(await p.locator(chip).first().evaluate(n => getComputedStyle(n).opacity), '0');
+    assert.equal(await p.locator(chip).first().evaluate(n => getComputedStyle(n).pointerEvents), 'none');
+    assert.equal(await p.locator(chip).first().getAttribute('aria-label'), 'Download MP3');
+    await p.locator(card).first().locator('a.th').hover();
+    await p.waitForTimeout(250);
+    assert.equal(await p.locator(chip).first().evaluate(n => getComputedStyle(n).opacity), '1');
+    const th = await p.locator(card).first().locator('a.th').boundingBox();
+    const c = await p.locator(chip).first().boundingBox();
+    assert.ok(Math.abs(th.x + th.width - (c.x + c.width) - 6) <= 1.5 && Math.abs(c.y - th.y - 6) <= 1.5, 'in the corner, 6 px in');
+    const d = await p.locator(card).first().locator('a.th > b').first().boundingBox();
+    assert.ok(Math.abs(c.height - d.height) <= 1 && !overlap({ x: c.x, y: c.y, r: c.x + c.width, b: c.y + c.height }, { x: d.x, y: d.y, r: d.x + d.width, b: d.y + d.height }), 'the badge\'s height, clear of it');
+    assert.equal(await p.locator(chip).first().innerText(), 'MP3');
+    await shot(p, 'card-mp3-hover-1400');
+    await p.mouse.move(2, 2);
+    await p.locator(chip).first().focus();
+    assert.equal(await p.locator(chip).first().evaluate(n => getComputedStyle(n).opacity), '1', 'keyboard focus shows it');
+    await p.evaluate(() => document.activeElement.blur());
+    await waitFor(() => mock.log.some(l => l.path === '/mp3/status'), 'one MP3 status batch');
+    await p.waitForTimeout(1200);
+    assert.equal(mock.log.filter(l => l.path === '/videos/status').length, 0, 'no transcript requests');
+    const asked = mock.log.filter(l => l.path === '/mp3/status').flatMap(l => l.body.video_ids);
+    assert.equal(new Set(asked).size, asked.length, 'each card asked once');
+    const before = mock.log.length;
+    await p.waitForTimeout(3000);
+    assert.equal(mock.log.length, before, 'nothing while idle');
+    assert.deepEqual(p.errors, []);
+    await p.close();
+  });
+
+  await step('mp3 cards: the first MP3 opens the folder dialog and starts once chosen; live percent and converting across tabs; saved reveals the file; watch page MP3 and Download again; a failure says why and retries; closing the dialog cancels with the reason', async () => {
+    mock.log.length = 0;
+    const a = await home(), b = await home();
+    await a.waitForSelector('#ytc-list .tsm');
+    await b.waitForSelector('#ytc-list .tsm');
+    const ids = await a.locator('#ytc-list .c[data-v]:has(.tsm)').evaluateAll(n => n.map(x => x.getAttribute('data-v')));
+    const [id, other] = ids;
+    const chip = mp3Of(id);
+    await a.locator(`#ytc-list .c[data-v="${id}"] a.th`).hover();
+    const url = a.url();
+    await a.click(chip);
+    await a.waitForFunction(s => document.querySelector(s)?.dataset.s === 'on', chip, { timeout: 8000 }).catch(async e => { throw new Error(`${e.message}\n${await a.locator(chip).evaluate(n => n.outerHTML)}\ntoast: ${await a.locator('#ytc-tsc-toast').count() ? await toast(a) : ''}\nlog: ${JSON.stringify(mock.log.filter(l => l.path.startsWith('/mp3')).slice(-5))}`); });
+    assert.equal(a.url(), url, 'the click did not open the video');
+    assert.match(await toast(a), /Choose the MP3 folder/);
+    const posts = () => mock.log.filter(l => l.path === '/mp3/jobs' && l.method === 'POST');
+    assert.deepEqual(posts().map(l => l.body), [{ video_id: id, again: false }]);
+    // The dialog is answered: the same download goes on by itself.
+    for (const p of [a, b]) await p.waitForFunction(s => document.querySelector(s)?.innerText === 'Queued', chip, { timeout: 9000 });
+    assert.equal(mock.state.mp3.directory, '/synthetic/Music');
+    const j = mock.state.mp3.jobs[0];
+    for (const [status, progress, text] of [['downloading', 37, '37%'], ['converting', 60, 'Converting']]) {
+      j.status = status; j.progress = progress;
+      for (const p of [a, b]) await p.waitForFunction(([s, t]) => document.querySelector(s)?.innerText === t, [chip, text], { timeout: 9000 });
+    }
+    assert.equal(await a.locator(chip).evaluate(n => n.style.getPropertyValue('--p')), '60%');
+    assert.match(await a.locator(chip).getAttribute('title'), /Converting to MP3, 60%.*cancel/);
+    await a.mouse.move(2, 2);
+    await a.waitForTimeout(200);
+    assert.equal(await a.locator(chip).evaluate(n => getComputedStyle(n).opacity), '1', 'a state shows without hover');
+    await shot(a, 'card-mp3-converting-1400');
+    j.status = 'saved'; j.progress = 100;
+    for (const p of [a, b]) await p.waitForFunction(s => document.querySelector(s)?.dataset.s === 'ok', chip, { timeout: 9000 });
+    await a.waitForFunction(() => /MP3 saved/.test(document.querySelector('#ytc-tsc-toast')?.textContent || ''), null, { timeout: 5000 });
+    assert.ok(!/MP3 saved/.test(await b.locator('#ytc-tsc-toast').count() ? await toast(b) : ''), 'only the tab that asked says so');
+    await a.locator(`#ytc-list .c[data-v="${id}"] a.th`).hover();
+    await a.click(chip);
+    await waitFor(() => mock.state.mp3.revealed.includes(id), 'the file is shown in Finder');
+    assert.equal(posts().length, 1, 'a saved MP3 is shown, not downloaded again');
+    await b.close();
+    // The watch page: the MP3 button, Download again beside it once saved.
+    const w = await open(`https://www.youtube.com/watch?v=${id}`);
+    await w.waitForSelector('#ytc-tsm-w[data-s=ok]', { timeout: 10000 });
+    assert.equal(await w.locator('#ytc-tsm-w span').textContent(), 'MP3 saved');
+    assert.ok(await w.locator('#ytc-tsm-a').isVisible());
+    assert.equal(await w.locator('#ytc-tsm-a').getAttribute('aria-label'), 'Download the MP3 again');
+    const row = await w.locator('#ytc-acts').boundingBox(), btn = await w.locator('#ytc-tsm-w').boundingBox();
+    assert.ok(btn.y >= row.y - 1 && btn.y + btn.height <= row.y + row.height + 1, 'in the action row');
+    await shot(w, 'watch-mp3-saved-1400');
+    await w.click('#ytc-tsm-a');
+    await w.waitForFunction(() => document.querySelector('#ytc-tsm-w span')?.textContent === 'MP3 queued', null, { timeout: 9000 });
+    assert.deepEqual(posts().at(-1).body, { video_id: id, again: true });
+    assert.ok(!(await w.locator('#ytc-tsm-a').isVisible()), 'Download again only once saved');
+    const k = mock.state.mp3.jobs[0];
+    k.status = 'failed'; k.error = 'This video is private.';
+    await w.waitForFunction(() => document.querySelector('#ytc-tsm-w')?.dataset.s === 'er', null, { timeout: 9000 });
+    assert.equal(await w.locator('#ytc-tsm-w span').textContent(), 'Retry MP3');
+    assert.match(await w.locator('#ytc-tsm-w').getAttribute('title'), /^This video is private\. Click to try again$/);
+    await w.click('#ytc-tsm-w');
+    await w.waitForFunction(() => document.querySelector('#ytc-tsm-w')?.dataset.s === 'on', null, { timeout: 9000 });
+    assert.equal(posts().length, 3, 'Retry asks again');
+    assert.deepEqual(posts().at(-1).body, { video_id: id, again: true }, 'and makes the file again');
+    // A page script's click does nothing.
+    const n = posts().length;
+    await w.evaluate(() => document.querySelector('#ytc-tsm-a').click());
+    await w.waitForTimeout(400);
+    assert.equal(posts().length, n);
+    assert.deepEqual(w.errors, []);
+    await w.close();
+    // No folder any more, and the dialog is closed: the download is cancelled, with the reason.
+    mock.state.mp3.directory = ''; mock.state.mp3.picker = 'cancelled';
+    await a.locator(`#ytc-list .c[data-v="${other}"] a.th`).hover();
+    await a.click(mp3Of(other));
+    await a.waitForFunction(() => /No MP3 folder was chosen, so the download was cancelled\./.test(document.querySelector('#ytc-tsc-toast')?.textContent || ''), null, { timeout: 12000 });
+    await a.waitForFunction(s => !document.querySelector(s)?.dataset.s, mp3Of(other), { timeout: 5000 });
+    // Idle again: no alarm, no polling.
+    for (const job of mock.state.mp3.jobs) if (['queued', 'downloading', 'converting', 'folder', 'retrying'].includes(job.status)) job.status = 'saved';
+    await waitFor(() => worker(() => chrome.alarms.getAll().then(x => x.length === 0)), 'the MP3 alarm stops when downloads end', 12000);
+    assert.ok(!(await a.evaluate(() => document.body.innerHTML)).includes('/private/must-not-reach-a-tab'), 'no path reaches a tab');
+    assert.deepEqual(a.errors, []);
+    await a.close();
+  });
+
+  await step('mp3 with Transcripts: both chips in one group (the Transcript chip keeps its corner), the MP3 button after the Transcript button; Turn off Transcripts keeps MP3; Turn off MP3 buttons takes only those away', async () => {
+    mock.state.mp3.directory = '/synthetic/Music'; mock.state.mp3.picker = 'chosen';
+    await enable();
+    const p = await home();
+    await p.waitForSelector('#ytc-list .c[data-v] .tsg > .tsm + .tsc');
+    const card = '#ytc-list .c[data-v]:has(.th b):not(:has(.lv))';
+    await p.locator(card).first().locator('a.th').hover();
+    await p.waitForTimeout(250);
+    const th = await p.locator(card).first().locator('a.th').boundingBox();
+    const t = await p.locator(`${card} .tsc`).first().boundingBox(), m = await p.locator(`${card} .tsm`).first().boundingBox();
+    assert.ok(Math.abs(th.x + th.width - (t.x + t.width) - 6) <= 1.5, 'the Transcript chip keeps its corner');
+    assert.ok(Math.abs(t.x - (m.x + m.width) - 4) <= 1.5 && Math.abs(t.y - m.y) <= 0.5, 'MP3 sits beside it, 4 px apart, aligned');
+    await shot(p, 'card-both-hover-1400');
+    const id = await p.locator(card).first().getAttribute('data-v');
+    const w = await open(`https://www.youtube.com/watch?v=${id}`);
+    await w.waitForSelector('#ytc-tsc-w');
+    await w.waitForSelector('#ytc-tsm-w');
+    assert.ok(await w.evaluate(() => !!(document.querySelector('#ytc-tsc-w').compareDocumentPosition(document.querySelector('#ytc-tsm-w')) & Node.DOCUMENT_POSITION_FOLLOWING)), 'MP3 after Transcript');
+    await w.close();
+    // Transcripts' own switch: off for Transcripts, MP3 stays.
+    const s = await open(ext('settings.html'));
+    await s.waitForSelector('#turn-off:not([hidden])', { timeout: 10000 });
+    await s.click('#turn-off');
+    await waitFor(async () => (await flag('ytcTranscriptsV1')) === null, 'Transcripts off');
+    await p.waitForFunction(() => !document.querySelector('.tsc') && !!document.querySelector('.tsm'), null, { timeout: 5000 });
+    assert.ok(await flag('ytcMp3V1'), 'MP3 stays on');
+    await s.waitForSelector('#mp3-off:not([hidden])');
+    await s.click('#mp3-off');
+    await waitFor(async () => (await flag('ytcMp3V1')) === null, 'MP3 off');
+    await p.waitForFunction(() => !document.querySelector('.tsm,.tsg'), null, { timeout: 5000 });
+    await s.waitForSelector('#mp3-on:not([hidden])');
+    await s.click('#mp3-on');
+    await waitFor(() => flag('ytcMp3V1'), 'MP3 on again');
+    await s.click('#turn-on');
+    await waitFor(() => flag('ytcTranscriptsV1'), 'Transcripts on again');
+    await p.waitForSelector('#ytc-list .tsg > .tsm + .tsc', { timeout: 5000 });
+    assert.deepEqual(p.errors, []);
+    await s.close();
+    await p.close();
+  });
+
+  await step('mp3 playlists: Download MP3s on a playlist page and in the watch page\'s playlist panel; the folder dialog, then "3 of 5" live across tabs; Stop keeps what is saved; a finished run is said once; the popup shows it with Stop, Folder and ×; a tab learns counts, never a path', async () => {
+    mock.state.mp3Capable = true;
+    mock.state.mp3.picker = 'chosen'; mock.state.mp3.playlists = [];
+    await worker(() => chrome.storage.local.set({ ytcMp3V1: { on: true } }));
+    mock.log.length = 0;
+    const PL = 'PL_pGtHsOvhtxX3WHo-Hi268L78XBziem_';
+    const a = await open(`https://www.youtube.com/playlist?list=${PL}`);
+    await a.waitForSelector('.feed .fh .tsm-p', { timeout: 15000 });
+    assert.equal(await a.locator('.tsm-p span').textContent(), 'Download MP3s');
+    assert.equal(await a.locator('.tsm-p').getAttribute('data-arg'), PL);
+    const h1 = await a.locator('.feed .fh h1').boundingBox(), btn = await a.locator('.tsm-p').boundingBox();
+    assert.ok(Math.abs(btn.y + btn.height / 2 - (h1.y + h1.height / 2)) <= 4, 'in the heading row');
+    await shot(a, 'playlist-mp3-idle-1400');
+    const first = await a.locator('#ytc-list .c[data-v]').first().getAttribute('data-v');
+    const w = await open(`https://www.youtube.com/watch?v=${first}&list=${PL}`);
+    await w.waitForSelector('.pl summary .tsm-pc', { timeout: 15000 });
+    await a.click('.tsm-p');
+    await waitFor(() => mock.log.some(l => l.path === '/mp3/playlists'), 'the playlist download is asked for');
+    const asked = mock.log.find(l => l.path === '/mp3/playlists').body;
+    assert.equal(asked.list_id, PL);
+    assert.equal(asked.title, (await a.locator('.feed .fh h1').textContent()).trim(), 'the subfolder is named after the playlist');
+    await a.waitForFunction(() => /Choose the folder for this playlist/.test(document.querySelector('#ytc-tsc-toast')?.textContent || ''), null, { timeout: 5000 });
+    for (const p of [a, w]) await p.waitForFunction(() => document.querySelector('.tsm-p span')?.textContent === '0 of 5', null, { timeout: 12000 });
+    const pl = mock.state.mp3.playlists[0];
+    pl.done = 3;
+    for (const p of [a, w]) await p.waitForFunction(() => document.querySelector('.tsm-p span')?.textContent === '3 of 5', null, { timeout: 9000 });
+    assert.equal(await a.locator('.tsm-p').evaluate(n => n.style.getPropertyValue('--p')), '60%');
+    assert.match(await a.locator('.tsm-p').getAttribute('title'), /^3 of 5 saved\. Click to stop the rest; finished files stay$/);
+    await shot(a, 'playlist-mp3-running-1400');
+    await shot(w, 'watch-panel-mp3-running-1400');
+    // Stop: the rest is cancelled, what is saved stays.
+    await a.click('.tsm-p');
+    await waitFor(() => mock.state.mp3.plStopped.includes(pl.id), 'Stop reaches the helper');
+    await a.waitForFunction(() => /Stopped\. 3 MP3s kept\./.test(document.querySelector('#ytc-tsc-toast')?.textContent || ''), null, { timeout: 5000 });
+    await a.waitForFunction(() => document.querySelector('.tsm-p span')?.textContent === 'Download MP3s', null, { timeout: 5000 });
+    assert.match(await a.locator('.tsm-p').getAttribute('title'), /Last time: 3 of 5 saved, 1 skipped\. Click to download what is missing/);
+    // Again (what is missing): to the end, said once, in the tab that asked.
+    await a.click('.tsm-p');
+    await waitFor(() => mock.state.mp3.playlists.length === 2, 'a new run');
+    for (const p of [a, w]) await p.waitForFunction(() => document.querySelector('.tsm-p span')?.textContent === '0 of 5', null, { timeout: 12000 });
+    Object.assign(mock.state.mp3.playlists[0], { done: 5, status: 'done' });
+    await a.waitForFunction(() => /Playlist saved: 5 of 5 MP3s, 1 skipped\./.test(document.querySelector('#ytc-tsc-toast')?.textContent || ''), null, { timeout: 12000 });
+    await w.waitForFunction(() => document.querySelector('.tsm-p span')?.textContent === 'Download MP3s', null, { timeout: 12000 });
+    assert.ok(!/Playlist saved/.test(await w.locator('#ytc-tsc-toast').count() ? await toast(w) : ''), 'only the tab that asked says so');
+    for (const p of [a, w]) assert.ok(!(await p.evaluate(() => document.documentElement.innerHTML)).includes('/private/must-not-reach-a-tab'), 'no path reaches a tab');
+    // A page script's click does nothing.
+    const n = mock.log.filter(l => l.path === '/mp3/playlists').length;
+    await a.evaluate(() => document.querySelector('.tsm-p').click());
+    await a.waitForTimeout(400);
+    assert.equal(mock.log.filter(l => l.path === '/mp3/playlists').length, n);
+    assert.deepEqual(a.errors, []);
+    assert.deepEqual(w.errors, []);
+    await a.close();
+    await w.close();
+    // The popup: one row per playlist download, with Folder and ×.
+    const pop = await open(ext('popup.html'), 400, 700);
+    await pop.waitForFunction(() => document.querySelectorAll('#mp3-rows .ptr-pl').length === 2, null, { timeout: 10000 });
+    assert.match(await pop.locator('#mp3-rows .ptr-pl').first().innerText(), /5 of 5 saved, 1 skipped in /);
+    await shot(pop, 'popup-playlists');
+    await pop.locator('#mp3-rows .ptr-pl [data-tx="pl-folder"]').first().click();
+    await waitFor(() => mock.state.mp3.plRevealed.length === 1, 'the folder is shown in Finder');
+    await pop.locator('#mp3-rows .ptr-pl .ptr-x').first().click();
+    assert.equal(await pop.locator('#mp3-rows .ptr-pl').count(), 1, 'gone at once');
+    await waitFor(() => mock.state.mp3.playlists[0].dismissed, 'kept by the helper');
+    assert.deepEqual(pop.errors, []);
+    await pop.close();
+  });
+
+  await step('needs attention: × removes an item at once and for good, Clear all removes the rest, the count follows; asking again shows a new failure; MP3 failures too; an older helper says to update', async () => {
+    const keep = { directory: mock.state.mp3.directory };
+    mock.reset();
+    mock.state.mp3Capable = true; mock.state.mp3.directory = keep.directory;
+    await enable();
+    await worker(() => chrome.storage.local.set({ ytcMp3V1: { on: true } }));
+    const jid = n => 'e'.repeat(31) + n;
+    for (const [n, v, title] of [[1, 'fffffffff01', 'First failed'], [2, 'fffffffff02', 'Second failed'], [3, 'fffffffff03', 'Third failed']]) {
+      mock.state.jobs.push(mockHelper.job(jid(n), v, 'failed', { error: 'YouTube said no.', title }));
+    }
+    mock.state.mp3.jobs.push({ id: 'd'.repeat(31) + '1', video_id: 'ggggggggg01', title: 'An MP3', status: 'failed', error: 'This video is private.', created_at: new Date().toISOString() });
+    mock.state.mp3.jobs.push({ id: 'd'.repeat(31) + '2', video_id: 'ggggggggg02', title: 'Another MP3', status: 'failed', error: 'This video is unavailable or was removed.', created_at: new Date().toISOString() });
+    let p = await open(ext('popup.html'), 400, 700);
+    await p.waitForFunction(() => document.querySelectorAll('#queue-errors .ptr-erow').length === 3, null, { timeout: 10000 });
+    assert.equal(await p.locator('#queue-stage').textContent(), '3 need attention');
+    assert.ok(await p.locator('#queue-clear').isVisible(), 'Clear all when there are several');
+    assert.equal(await p.locator('#queue-errors .ptr-x').first().getAttribute('aria-label'), 'Remove First failed from this list');
+    await shot(p, 'popup-attention-remove');
+    // × : gone at once, the count right after.
+    await p.locator(`#queue-errors .ptr-x[data-arg="${jid(1)}"]`).click();
+    assert.equal(await p.locator(`#queue-errors .ptr-erow[data-k="${jid(1)}"]`).count(), 0, 'gone at once');
+    assert.equal(await p.locator('#queue-stage').textContent(), '2 need attention', 'the count at once');
+    await waitFor(() => mock.log.some(l => l.path === '/queue/attention/dismiss'), 'the helper keeps it');
+    assert.deepEqual(mock.log.find(l => l.path === '/queue/attention/dismiss').body, { ids: [jid(1)] });
+    await waitFor(async () => /2 need attention/.test(await worker(() => chrome.action.getTitle({}))), 'the toolbar follows', 8000);
+    // For good: the popup opened again still has two.
+    await p.close();
+    p = await open(ext('popup.html'), 400, 700);
+    await p.waitForFunction(() => document.querySelectorAll('#queue-errors .ptr-erow').length === 2, null, { timeout: 10000 });
+    assert.ok(mock.state.jobs.some(j => j.id === jid(1)), 'the transcript record stays');
+    // Clear all.
+    await p.click('#queue-clear');
+    await p.waitForFunction(() => !document.querySelector('#queue-errors .ptr-erow'), null, { timeout: 5000 });
+    await waitFor(() => mock.log.filter(l => l.path === '/queue/attention/dismiss').length === 2, 'Clear all reaches the helper');
+    assert.deepEqual(mock.log.filter(l => l.path === '/queue/attention/dismiss').at(-1).body, { all: true });
+    await p.waitForFunction(() => !/attention/.test(document.querySelector('#queue-stage').textContent), null, { timeout: 8000 });
+    await waitFor(async () => !/attention/.test(await worker(() => chrome.action.getTitle({}))), 'the toolbar has nothing to report', 8000);
+    // Asking for a video again works, and a new failure shows again.
+    mock.state.jobs.push(mockHelper.job(jid(4), 'fffffffff01', 'failed', { error: 'YouTube said no again.', title: 'First failed' }));
+    await p.waitForFunction(() => document.querySelectorAll('#queue-errors .ptr-erow').length === 1, null, { timeout: 8000 }).catch(async e => { throw new Error(`${e.message}\n${await p.locator('#queue-card').evaluate(n => n.outerHTML)}\n${JSON.stringify(mock.log.filter(l => l.path.startsWith('/queue')).slice(-4).map(l => [l.path, l.at]))} now ${Date.now()}`); });
+    // MP3 failures: their own rows, the same ×.
+    await p.waitForFunction(() => document.querySelectorAll('#mp3-rows .ptr-mp3').length === 2, null, { timeout: 8000 }).catch(async e => { throw new Error(`${e.message}\n${await p.evaluate(() => document.querySelector('#popup-tr').innerHTML.slice(0, 3000))}\n${JSON.stringify(mock.log.filter(l => l.path.startsWith('/mp3')).slice(-4))}\nflag ${JSON.stringify(await flag('ytcMp3V1'))}`); });
+    assert.match(await p.locator('#mp3-rows').innerText(), /This video is private\./);
+    assert.ok(await p.locator('#mp3-clear').isVisible());
+    await p.locator(`#mp3-rows .ptr-x[data-arg="${'d'.repeat(31)}1"]`).click();
+    assert.equal(await p.locator('#mp3-rows .ptr-mp3').count(), 1, 'gone at once');
+    await waitFor(() => mock.state.mp3.jobs.find(j => j.video_id === 'ggggggggg01').dismissed, 'kept by the helper');
+    await p.locator('#mp3-rows [data-tx="mp3-retry"]').click();
+    await waitFor(() => mock.state.mp3.jobs.some(j => j.video_id === 'ggggggggg02' && j.status === 'queued'), 'Retry asks again');
+    await p.close();
+    // An older helper: removing says plainly to update it, and the item stays.
+    mock.state.mp3Capable = false;
+    p = await open(ext('popup.html'), 400, 700);
+    await p.waitForSelector('#queue-errors .ptr-x');
+    await p.locator('#queue-errors .ptr-x').first().click();
+    await p.waitForFunction(re => new RegExp(re).test(document.querySelector('#notice')?.textContent || ''), UPDATE.source, { timeout: 8000 });
+    await p.waitForFunction(() => document.querySelectorAll('#queue-errors .ptr-erow').length === 1, null, { timeout: 5000 });
+    assert.deepEqual(p.errors, []);
+    await p.close();
+    // Leave the browser as the other steps expect: an older helper, no MP3 controls.
+    await worker(() => chrome.storage.local.remove('ytcMp3V1'));
+  });
+
   await step('transcripts TV mode: never, even with the flag on: no chips, no button, no message, no request', async () => {
     mock.reset();
+    mock.state.mp3Capable = true;
     await enable();
+    await worker(() => chrome.storage.local.set({ ytcMp3V1: { on: true } }));
+    // Other (desktop) tabs the suite keeps open follow the flags; only the TV page's requests count here.
+    await new Promise(r => setTimeout(r, 800));
+    mock.log.length = 0;
     const n0 = await native();
     const tv = await ctx.newPage();
     await tv.setViewportSize({ width: 1280, height: 720 });
@@ -1525,8 +1842,9 @@ async function steps({ step, ctx, sw, mock, incidents, HOME, CT_SKY }) {
     await tv.goto('https://www.youtube.com/', { waitUntil: 'commit' });
     await tv.waitForSelector('#ytc-list .c[data-v] .t', { timeout: 20000 });
     await tv.waitForTimeout(500);
-    assert.equal(await tv.locator('.tsc,.tsc-w,.tsc-ch').count(), 0);
-    assert.deepEqual(mock.log.filter(l => l.path === '/videos/status' || l.method === 'POST'), [], 'nothing asked from the TV page (the worker\'s own toolbar read is not the page)');
+    assert.equal(await tv.locator('.tsc,.tsc-w,.tsc-ch,.tsm,.tsm-w,.tsg').count(), 0);
+    assert.deepEqual(mock.log.filter(l => l.path === '/videos/status' || l.path === '/mp3/status' || l.method === 'POST').map(l => `${l.method} ${l.path} ${JSON.stringify(l.body).slice(0, 80)}`), [], 'nothing asked from the TV page (the worker\'s own toolbar read is not the page)');
+    await worker(() => chrome.storage.local.remove('ytcMp3V1'));
     assert.equal(await native(), n0);
     await tv.evaluate(() => { for (const k of ['ytc:platform', 'ytc-test-noready']) localStorage.removeItem(k); }).catch(() => {});
     await tv.close();

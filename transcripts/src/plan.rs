@@ -16,7 +16,17 @@ const CONTENT_ACTIONS: &[&str] = &[
     "cancelChannelPreview",
     "openReaderVideo",
     "channelPanel",
+    "startMp3",
+    "cancelMp3",
+    "getMp3Statuses",
+    "revealMp3",
+    "startMp3Playlist",
+    "stopMp3Playlist",
 ];
+/// The MP3 actions: they need only a paired helper (no Azure), and Transcripts' own switch does not hold them.
+pub const MP3_ACTIONS: &[&str] = &["startMp3Playlist", "stopMp3Playlist", "revealMp3Playlist", "startMp3", "cancelMp3", "getMp3Statuses", "revealMp3", "getMp3Jobs", "getMp3Settings", "chooseMp3Folder", "getMp3FolderChoice", "revealMp3Folder", "mp3TurnOff", "mp3TurnOn"];
+/// Said when the installed helper predates MP3 downloads or removing notices.
+pub const UPDATE_HELPER: &str = "Update the helper: double-click Install Helper.command in Redline’s helper folder.";
 const DENIED: &str = "This request is not allowed.";
 
 /// Return true for an extension page, false for an authorized YouTube content
@@ -92,6 +102,14 @@ fn video_id(value: &Value) -> Result<String, String> {
         })
         .map(str::to_owned)
         .ok_or_else(|| "Invalid YouTube video identifier.".to_owned())
+}
+/// A YouTube playlist that has an end: not Watch later, Liked videos or a Mix.
+pub fn list_id(value: &Value) -> Result<String, String> {
+    value
+        .as_str()
+        .filter(|s| (10..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') && !s.starts_with("RD"))
+        .map(str::to_owned)
+        .ok_or_else(|| "This playlist cannot be downloaded.".to_owned())
 }
 fn preview_id(value: &Value) -> Result<String, String> {
     ascii_id(value, "Invalid channel preview.")
@@ -185,6 +203,79 @@ pub fn plan(message: &Value, trusted: bool) -> Result<Option<Value>, String> {
         "cancelVideo" | "revealVideoFile" => {
             video_id(&message["videoId"])?;
             return Ok(None);
+        }
+        "startMp3" | "cancelMp3" | "revealMp3" => {
+            video_id(&message["videoId"])?;
+            if message.get("again").is_some_and(|v| !v.is_boolean()) {
+                return Err("Invalid MP3 request.".into());
+            }
+            return Ok(None);
+        }
+        "getMp3Statuses" => {
+            let list = message["videoIds"].as_array().filter(|v| v.len() <= 200).ok_or_else(|| "Check up to 200 video statuses at a time.".to_owned())?;
+            for id in list {
+                video_id(id)?;
+            }
+            if let Some(lists) = message.get("listIds") {
+                let lists = lists.as_array().filter(|v| v.len() <= 20).ok_or_else(|| "Check up to 20 playlists at a time.".to_owned())?;
+                for list in lists {
+                    list_id(list)?;
+                }
+            }
+            return Ok(None);
+        }
+        "startMp3Playlist" => {
+            list_id(&message["listId"])?;
+            if message.get("title").is_some_and(|t| !t.is_string() || t.as_str().is_some_and(|t| t.chars().count() > 300)) {
+                return Err("Invalid playlist title.".into());
+            }
+            return Ok(None);
+        }
+        "stopMp3Playlist" | "revealMp3Playlist" => {
+            message["id"].as_str().filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).ok_or_else(|| "Invalid playlist download.".to_owned())?;
+            return Ok(None);
+        }
+        "getMp3Jobs" | "mp3TurnOff" | "mp3TurnOn" => return Ok(None),
+        "getMp3Settings" => {
+            let mut p = request("/mp3/settings", "GET");
+            p["notFoundMessage"] = json!(UPDATE_HELPER);
+            p
+        }
+        "chooseMp3Folder" => {
+            let mut p = request("/mp3/folder/choose", "POST");
+            p["canReconnect"] = json!(false);
+            p["notFoundMessage"] = json!(UPDATE_HELPER);
+            p
+        }
+        "getMp3FolderChoice" => {
+            let mut p = request("/mp3/folder/choose", "GET");
+            p["notFoundMessage"] = json!(UPDATE_HELPER);
+            p
+        }
+        "revealMp3Folder" => {
+            let mut p = request("/mp3/folder/reveal", "POST");
+            p["canReconnect"] = json!(false);
+            p["notFoundMessage"] = json!(UPDATE_HELPER);
+            p
+        }
+        "dismissAttention" => {
+            let body = if message["all"] == true {
+                json!({"all":true})
+            } else {
+                let items = message["ids"].as_array().filter(|a| !a.is_empty() && a.len() <= 1000).ok_or_else(|| "Choose what to remove.".to_owned())?;
+                let mut ids: Vec<String> = vec![];
+                for item in items {
+                    let id = item.as_str().filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).ok_or_else(|| "Choose what to remove.".to_owned())?;
+                    if !ids.iter().any(|x| x == id) {
+                        ids.push(id.to_owned());
+                    }
+                }
+                json!({"ids":ids})
+            };
+            let mut p = with_body("/queue/attention/dismiss", body);
+            p["canReconnect"] = json!(false);
+            p["notFoundMessage"] = json!(UPDATE_HELPER);
+            p
         }
         "cancelQueue" => return Ok(None),
         "getVideoStatuses" => {
@@ -496,6 +587,14 @@ mod tests {
             "chooseExportDirectory",
             "revealExportDirectory",
             "getQueueIssues",
+            "getMp3Jobs",
+            "getMp3Settings",
+            "chooseMp3Folder",
+            "getMp3FolderChoice",
+            "revealMp3Folder",
+            "mp3TurnOff",
+            "mp3TurnOn",
+            "dismissAttention",
         ] {
             assert_eq!(
                 plan(&json!({"action":action}), false).unwrap_err(),
@@ -685,6 +784,35 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn mp3_messages_are_checked_and_dismissal_sends_only_ids() {
+        for action in ["startMp3", "cancelMp3", "revealMp3"] {
+            assert!(plan(&json!({"action":action,"videoId":"abcdefghijk"}), false).unwrap().is_none(), "{action}");
+            assert!(plan(&json!({"action":action,"videoId":"../../x"}), false).is_err(), "{action}");
+        }
+        assert!(plan(&json!({"action":"startMp3","videoId":"abcdefghijk","again":"yes"}), false).is_err());
+        assert!(plan(&json!({"action":"getMp3Statuses","videoIds":vec!["abcdefghijk";201]}), false).is_err());
+        assert!(plan(&json!({"action":"getMp3Statuses","videoIds":["abcdefghijk"]}), false).unwrap().is_none());
+        let id = &"c".repeat(32);
+        let planned = p(json!({"action":"dismissAttention","ids":[id,id],"path":"/x"}));
+        assert_eq!((planned["path"].as_str(), planned["body"].clone()), (Some("/queue/attention/dismiss"), json!({"ids":[id]})));
+        assert_eq!(p(json!({"action":"dismissAttention","all":true}))["body"], json!({"all":true}));
+        assert_eq!(p(json!({"action":"dismissAttention","all":true}))["notFoundMessage"], UPDATE_HELPER);
+        for bad in [json!({"action":"dismissAttention"}), json!({"action":"dismissAttention","ids":[]}), json!({"action":"dismissAttention","ids":["../x"]})] {
+            assert!(plan(&bad, true).is_err(), "{bad}");
+        }
+        assert_eq!(p(json!({"action":"chooseMp3Folder","path":"/anywhere"}))["path"], "/mp3/folder/choose");
+        assert!(plan(&json!({"action":"startMp3Playlist","listId":"PLabcdefghij0123","title":"Road trip"}), false).unwrap().is_none());
+        for bad in [json!("RDabcdefghij"), json!("WL"), json!("PL../../etc/x"), json!(7)] {
+            assert!(plan(&json!({"action":"startMp3Playlist","listId":bad}), false).is_err(), "{bad}");
+        }
+        assert!(plan(&json!({"action":"startMp3Playlist","listId":"PLabcdefghij0123","title":"x".repeat(301)}), false).is_err());
+        assert!(plan(&json!({"action":"stopMp3Playlist","id":"c".repeat(32)}), false).unwrap().is_none());
+        assert!(plan(&json!({"action":"stopMp3Playlist","id":"../x"}), false).is_err());
+        assert_eq!(plan(&json!({"action":"revealMp3Playlist","id":"c".repeat(32)}), false).unwrap_err(), DENIED, "only the extension's own pages show folders");
+        assert!(plan(&json!({"action":"getMp3Statuses","videoIds":[],"listIds":vec!["PLabcdefghij0123";21]}), false).is_err());
+        assert!(p(json!({"action":"chooseMp3Folder","path":"/anywhere"}))["body"].is_null());
     }
     #[test]
     fn direct_settings_only_send_declared_fields() {

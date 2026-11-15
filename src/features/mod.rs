@@ -21,6 +21,8 @@ pub mod progress;
 pub mod search_filters;
 pub mod topics;
 #[cfg(feature = "transcribe")]
+pub mod mp3;
+#[cfg(feature = "transcribe")]
 pub mod transcribe;
 #[cfg(not(feature = "transcribe"))]
 #[path = "transcribe_off.rs"]

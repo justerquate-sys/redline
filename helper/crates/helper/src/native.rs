@@ -206,16 +206,42 @@ async fn native_output(
 }
 
 pub async fn choose_export_directory() -> Result<Option<PathBuf>> {
+    choose_directory("Choose a folder for your transcript documents", None).await
+}
+/// The system's folder dialog with a fixed prompt (never text from a request), opening at `default` when given (the
+/// path goes to the script as an argument, never into its text). None: the person closed it.
+pub async fn choose_directory(
+    prompt: &'static str,
+    default: Option<&Path>,
+) -> Result<Option<PathBuf>> {
+    // Test builds only (the feature is never in a release): tests answer the dialog, so none ever opens on a desk.
+    #[cfg(feature = "loopback-speech")]
+    if let Ok(answer) = std::env::var("SCRIBE_TEST_FOLDER_DIALOG") {
+        return Ok(match answer.as_str() {
+            "cancel" => None,
+            "default" => default.map(Path::to_path_buf),
+            path => Some(PathBuf::from(path)),
+        });
+    }
     if !cfg!(target_os = "macos") {
         return Err(Error::bad_request(
             "The folder picker currently supports macOS.",
         ));
     }
-    let script = "POSIX path of (choose folder with prompt \"Choose a folder for your transcript documents\")";
+    let script = match default {
+        Some(_) => format!(
+            "on run argv\nreturn POSIX path of (choose folder with prompt \"{prompt}\" default location (POSIX file (item 1 of argv)))\nend run"
+        ),
+        None => format!("POSIX path of (choose folder with prompt \"{prompt}\")"),
+    };
+    let mut args: Vec<&std::ffi::OsStr> = vec!["-e".as_ref(), script.as_str().as_ref()];
+    if let Some(default) = default {
+        args.push(default.as_os_str());
+    }
     let output = native_output(
         "/usr/bin/osascript",
-        &["-e".as_ref(), script.as_ref()],
-        Duration::from_secs(120),
+        &args,
+        Duration::from_secs(300),
         "The folder picker could not open. Try choosing the destination again.",
     )
     .await?;

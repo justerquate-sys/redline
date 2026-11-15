@@ -22,7 +22,7 @@ fn io_error(message: &str) -> Error {
     Error::internal(message)
 }
 
-struct ProcessGroup(u32);
+pub(crate) struct ProcessGroup(pub(crate) u32);
 impl ProcessGroup {
     fn signal(&self, hard: bool) {
         #[cfg(unix)]
@@ -40,7 +40,7 @@ impl Drop for ProcessGroup {
     }
 }
 
-fn command(args: &[String], directory: &Path) -> Result<Command> {
+pub(crate) fn command(args: &[String], directory: &Path) -> Result<Command> {
     let program = args
         .first()
         .ok_or_else(|| io_error("The downloader command was empty."))?;
@@ -61,7 +61,7 @@ fn command(args: &[String], directory: &Path) -> Result<Command> {
     Ok(command)
 }
 
-async fn read_bounded<R: AsyncRead + Unpin>(
+pub(crate) async fn read_bounded<R: AsyncRead + Unpin>(
     mut source: R,
     limit: usize,
     tail: bool,
@@ -94,7 +94,7 @@ async fn read_bounded<R: AsyncRead + Unpin>(
     }
 }
 
-async fn stop(child: &mut Child, group: &ProcessGroup) {
+pub(crate) async fn stop(child: &mut Child, group: &ProcessGroup) {
     group.signal(false);
     if tokio::time::timeout(Duration::from_secs(5), child.wait())
         .await
@@ -413,6 +413,89 @@ where
         ));
     }
     Ok(())
+}
+
+/// What a process said: its exit (None when it was stopped), every stdout line the caller kept, and the end of stderr.
+pub struct Lines {
+    pub success: bool,
+    pub stdout: Vec<String>,
+    pub stderr: Vec<u8>,
+}
+
+/// Runs a process and hands each stdout line to `line` as it arrives (`true` keeps it in `Lines::stdout`). Only a
+/// cancellation, a spawn failure or the timeout are errors here: the caller reads a failed exit from `Lines`.
+pub async fn run_lines<F: FnMut(&str) -> bool>(
+    args: &[String],
+    directory: &Path,
+    message: &str,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    mut line: F,
+) -> Result<Lines> {
+    if cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    let mut child = command(args, directory)?
+        .spawn()
+        .map_err(|_| io_error(message))?;
+    let group = ProcessGroup(child.id().ok_or_else(|| io_error(message))?);
+    let stdout = child.stdout.take().ok_or_else(|| io_error(message))?;
+    let stderr = child.stderr.take().ok_or_else(|| io_error(message))?;
+    let err_task = tokio::spawn(read_bounded(stderr, 64 * 1024, true));
+    let mut reader = BufReader::new(stdout);
+    let mut kept = vec![];
+    let mut kept_bytes = 0usize;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let read: Result<()> = async {
+        loop {
+            let mut buffer = Vec::new();
+            let mut limited = (&mut reader).take(8 * 1024 * 1024 + 1);
+            let count = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(cancelled()),
+                _ = tokio::time::sleep_until(deadline) => return Err(Error::bad_request(format!("{message} The operation timed out."))),
+                read = limited.read_until(b'\n', &mut buffer) => read.map_err(|_| io_error(message))?,
+            };
+            if count == 0 {
+                return Ok(());
+            }
+            let text = String::from_utf8_lossy(&buffer);
+            let text = text.trim_end_matches(['\r', '\n']);
+            if line(text) {
+                kept_bytes += text.len();
+                if kept_bytes > 64 * 1024 * 1024 {
+                    return Err(io_error("The downloader returned oversized output."));
+                }
+                kept.push(text.to_owned());
+            }
+        }
+    }
+    .await;
+    let status = if read.is_ok() {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(cancelled()),
+            status = tokio::time::timeout_at(deadline, child.wait()) => match status {
+                Ok(Ok(status)) => Ok(Some(status)),
+                Ok(Err(_)) => Err(io_error(message)),
+                Err(_) => Err(Error::bad_request(format!("{message} The operation timed out."))),
+            }
+        }
+    } else {
+        Ok(None)
+    };
+    stop(&mut child, &group).await;
+    let stderr = tokio::time::timeout(Duration::from_secs(5), err_task)
+        .await
+        .map_err(|_| io_error(message))?
+        .map_err(|_| io_error(message))??;
+    read?;
+    let status = status?;
+    Ok(Lines {
+        success: status.is_some_and(|s| s.success()),
+        stdout: kept,
+        stderr,
+    })
 }
 
 pub fn words(args: &[&str]) -> Vec<String> {

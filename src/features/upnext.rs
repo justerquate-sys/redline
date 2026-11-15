@@ -212,7 +212,11 @@ pub fn panel(pl: Option<&Playlist>, cur: &str) -> String {
     } else {
         out.push_str(&format!("{} / {}", pos + 1, pl.total));
     }
-    out.push_str("</span></summary><ol class=\"pll\" id=\"");
+    out.push_str("</span>");
+    if !pl.infinite {
+        crate::features::transcribe::playlist_panel_button(&mut out, &pl.id, &pl.title);
+    }
+    out.push_str("</summary><ol class=\"pll\" id=\"");
     out.push_str(LIST);
     out.push_str("\">");
     for (i, it) in pl.items.iter().enumerate() {

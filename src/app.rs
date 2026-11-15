@@ -1879,7 +1879,7 @@ impl App {
         if mods & 64 != 0 && crate::tv::on() && !crate::tv::repeats(act, arg) {
             return true;
         }
-        if act.starts_with("tsc") {
+        if act.starts_with("tsc") || act.starts_with("tsm") {
             return crate::features::transcribe::on_click(act, arg, mods);
         }
         crate::telemetry::input(if kbd { "keyboard" } else { "pointer" });

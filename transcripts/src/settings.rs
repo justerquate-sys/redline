@@ -15,6 +15,8 @@ struct S {
     export: Option<Value>,
     export_busy: bool,
     picker: bool,
+    mp3_picker: bool,
+    mp3_known: bool,
     /// A settings file waiting for an answer: the keys to write, how many were left out, the secrets it brings.
     import: Option<(Vec<String>, usize, Vec<&'static str>)>,
 }
@@ -30,15 +32,17 @@ pub fn boot() {
     spawn_local(refresh_pair());
     spawn_local(check_connection(true));
     spawn_local(load_export());
+    spawn_local(load_mp3());
 }
 
 fn shell() -> String {
     format!(
         r##"<div class="tx-app"><header class="tx-top"><a class="tx-brand" href="reader.html">{mark}<span>Transcripts</span></a><span class="tx-gap"></span><a class="tx-b quiet" href="reader.html">Library</a></header>
-<div class="tx-shell settings"><nav class="tx-nav" aria-label="Settings sections"><a href="#save-folder">Save folder</a><a href="#helper">Local helper</a><a href="#azure">Azure</a><a href="#use">Using transcripts</a><a href="#pairing">Manual pairing</a><a href="#settings-file">Settings file</a></nav>
+<div class="tx-shell settings"><nav class="tx-nav" aria-label="Settings sections"><a href="#save-folder">Save folder</a><a href="#mp3">MP3 folder</a><a href="#helper">Local helper</a><a href="#azure">Azure</a><a href="#use">Using transcripts</a><a href="#pairing">Manual pairing</a><a href="#settings-file">Settings file</a></nav>
 <main class="tx-settings"><h1>Settings</h1>
 <section id="switch" class="tx-panel" hidden><div class="tx-row spread wrap"><h2>Transcripts</h2><span id="switch-state" class="tx-state"></span></div><p class="tx-hint">Turning it off takes the controls off YouTube and stops every request to the helper. Your transcripts and settings stay.</p><div class="tx-row"><button type="button" id="turn-off" class="tx-b" data-tx="turn-off" hidden>Turn off Transcripts</button><button type="button" id="turn-on" class="tx-b primary" data-tx="turn-on" hidden>Turn on Transcripts</button></div><div id="switch-notice" class="tx-notice" role="status" hidden></div></section>
 <section id="save-folder" class="tx-panel"><div class="tx-row spread wrap"><h2>Save folder</h2><span id="export-status" class="tx-state">Loading</span></div><p class="tx-hint">A folder on this computer. Each finished transcript can save here automatically; library folders become its subfolders.</p><p id="export-directory" class="tx-path">Loading</p><button type="button" id="choose-directory" class="tx-b primary" data-tx="choose-directory" disabled>Choose save folder</button><form id="export-form" class="tx-stack" data-tx-submit="export"><label class="tx-check"><input id="auto-export" type="checkbox" disabled>Save each finished transcript automatically</label><div class="tx-field"><label for="export-format">Document format</label><select id="export-format" disabled><option value="txt">Plain text (.txt)</option><option value="md">Markdown (.md)</option></select></div><p id="export-help" class="tx-hint"></p><div><button type="submit" id="save-export" class="tx-b" disabled>Save these choices</button></div></form><div id="export-notice" class="tx-notice" role="status" hidden></div></section>
+<section id="mp3" class="tx-panel"><div class="tx-row spread wrap"><h2>MP3 folder</h2><span id="mp3-status" class="tx-state">Loading</span></div><p class="tx-hint">MP3 downloads need only the helper, not Azure. Each one is the best audio YouTube offers, converted on this computer (VBR, about 245 kbit/s), with its title, channel and cover. Nothing is uploaded.</p><p id="mp3-directory" class="tx-path">Loading</p><div class="tx-row wrap"><button type="button" id="mp3-choose" class="tx-b primary" data-tx="mp3-choose" disabled>Choose MP3 folder</button><button type="button" id="mp3-reveal" class="tx-b quiet" data-tx="mp3-reveal" hidden>Show in Finder</button><button type="button" id="mp3-off" class="tx-b quiet" data-tx="mp3-off" hidden>Turn off MP3 buttons</button><button type="button" id="mp3-on" class="tx-b" data-tx="mp3-on" hidden>Turn on MP3 buttons</button></div><div id="mp3-notice" class="tx-notice" role="status" hidden></div></section>
 <section id="helper" class="tx-panel"><div class="tx-row spread wrap"><h2>Local helper</h2><button type="button" id="check-health" class="tx-b small" data-tx="check">Check connection</button></div><span id="helper-status" class="tx-state" role="status">Connecting</span><p id="helper-description" class="tx-hint">Looking for the helper on this computer.</p><dl id="health-details" class="tx-facts"></dl><div id="helper-notice" class="tx-notice" role="status" hidden></div></section>
 <section id="azure" class="tx-panel"><div class="tx-row spread wrap"><h2>Azure connection</h2><span id="azure-status" class="tx-state">Loading</span></div><form id="azure-form" class="tx-stack" data-tx-submit="azure"><div class="tx-field"><label for="azure-endpoint">Azure endpoint or Microsoft Foundry project URL</label><input id="azure-endpoint" type="url" autocomplete="off" spellcheck="false" placeholder="https://your-resource.services.ai.azure.com/api/projects/your-project" required data-tx-input="azure"><p class="tx-hint">Your resource endpoint or Foundry project URL. The helper converts it to the right transcription endpoint.</p></div><div class="tx-field"><label for="azure-key">Azure API key</label><input id="azure-key" type="password" autocomplete="off" spellcheck="false" placeholder="Enter your Azure API key" data-tx-input="azure"><p id="key-state" class="tx-hint">The key is saved by the local helper on this computer, outside browser storage.</p></div><div class="tx-stack tight"><label class="tx-check"><input id="use-brave-login" type="checkbox" data-tx-change="azure">Use my Brave login for YouTube downloads</label><p class="tx-hint">Optional, if YouTube asks you to sign in. The helper reads your local Brave cookies to reach YouTube. Cookies are never sent to Azure.</p></div><div class="tx-row wrap"><button type="submit" id="save-azure" class="tx-b primary" disabled>Save connection</button><button type="button" id="test-azure" class="tx-b" data-tx="test" disabled>Test Azure connection</button></div><p class="tx-hint">The test sends 0.75 seconds of silent audio to Azure. A tiny usage charge may apply.</p></form><div id="notice" class="tx-notice" role="status" hidden></div></section>
 <section id="use" class="tx-panel"><h2>Using transcripts</h2><p class="tx-hint">Once Azure is connected, a small transcript control appears when you point at a video card on YouTube, and a Transcript button on each video page. Videos join your queue while you keep browsing. Open the library to read, copy or save them.</p><p class="tx-hint">On a channel page, choose All videos or Past year to queue that channel. Shorts stay out unless you include them.</p><p class="tx-hint">The helper and Azure costs are yours. Setup is described in the <a href="https://github.com/justerquate-sys/redline#transcripts" target="_blank" rel="noopener noreferrer">README</a>.</p></section>
@@ -129,6 +133,77 @@ async fn poll_choice(initial: Value) {
     update_export_controls();
 }
 
+fn render_mp3(settings: &Value) {
+    let dir = settings["directory"].as_str().unwrap_or("");
+    host::text("mp3-directory", if dir.is_empty() { "No folder chosen yet. The first MP3 you ask for opens the folder dialog." } else { dir });
+    host::text("mp3-status", if dir.is_empty() { "Choose a folder" } else { "Ready" });
+    set("mp3-status", "class", if dir.is_empty() { "tx-state" } else { "tx-state ready" });
+    show("mp3-reveal", !dir.is_empty());
+    with(|s| s.mp3_known = true);
+    disable("mp3-choose", with(|s| s.mp3_picker));
+}
+
+/// An installed helper that predates MP3 says so in words someone can act on.
+fn mp3_unavailable(message: &str) {
+    let update = message == crate::plan::UPDATE_HELPER;
+    host::text("mp3-status", if update { "Update needed" } else { "Connect the helper below" });
+    set("mp3-status", "class", if update { "tx-state error" } else { "tx-state" });
+    host::text("mp3-directory", if update { "This helper cannot make MP3s yet." } else { "Folder unavailable" });
+    disable("mp3-choose", true);
+    show("mp3-reveal", false);
+    notice("mp3-notice", message, if update { "info" } else { "error" });
+}
+
+async fn load_mp3() {
+    match send("getMp3Settings", json!({})).await {
+        Ok(v) => {
+            render_mp3(&v);
+            notice("mp3-notice", "", "");
+            if let Ok(choice) = send("getMp3FolderChoice", json!({})).await
+                && choice["pending"] == true
+            {
+                poll_mp3(choice).await;
+            }
+        }
+        Err(e) => mp3_unavailable(&e),
+    }
+}
+
+async fn poll_mp3(initial: Value) {
+    if with(|s| std::mem::replace(&mut s.mp3_picker, true)) {
+        return;
+    }
+    disable("mp3-choose", true);
+    host::text("mp3-choose", "Choose a folder in the system dialog");
+    let result = async {
+        let mut choice = initial;
+        while choice["pending"] == true {
+            host::wait(1000.).await;
+            choice = send("getMp3FolderChoice", json!({})).await?;
+        }
+        Ok::<_, String>(choice)
+    }
+    .await;
+    with(|s| s.mp3_picker = false);
+    host::text("mp3-choose", "Choose MP3 folder");
+    match result {
+        Ok(choice) => {
+            render_mp3(&choice);
+            if let Some(e) = choice["error"].as_str() {
+                notice("mp3-notice", e, "error");
+            } else if choice["cancelled"] == true {
+                notice("mp3-notice", "Folder selection cancelled. Your MP3 folder was kept.", "info");
+            } else {
+                notice("mp3-notice", "Folder selected. New MP3s are saved here.", "success");
+            }
+        }
+        Err(e) => {
+            disable("mp3-choose", false);
+            notice("mp3-notice", &e, "error");
+        }
+    }
+}
+
 fn changed() -> bool {
     let saved = with(|s| s.saved.clone());
     saved.is_some_and(|s| host::read_value("azure-endpoint").trim() != s["endpoint"].as_str().unwrap_or("") || !host::read_value("azure-key").is_empty() || host::read_checked("use-brave-login") != (s["use_brave_login"] == true))
@@ -165,6 +240,8 @@ async fn refresh_pair() {
             let paired = v["paired"] == true;
             host::text("pair-state", if paired { "This browser has a saved helper connection." } else { "Automatic pairing runs when the helper is needed." });
             disable("forget-token", !paired);
+            show("mp3-off", v["mp3_on"] == true);
+            show("mp3-on", v["mp3_off"] == true);
             let (on, off) = (v["on"] == true, v["turned_off"] == true);
             show("switch", on || off);
             show("turn-off", on);
@@ -202,6 +279,11 @@ async fn check_connection(load: bool) {
             let facts = [("Model", health["model"].as_str().unwrap_or("MAI-Transcribe-2").to_owned()), ("Video downloader", tool(d["yt_dlp"] == true).to_owned()), ("Audio processing", tool(d["ffmpeg"] == true && d["ffprobe"] == true).to_owned())];
             let html: String = facts.iter().map(|(k, v)| format!("<dt>{k}</dt><dd>{}</dd>", esc(v))).collect();
             put("health-details", &html);
+            if !crate::worker::can_mp3(&health) {
+                mp3_unavailable(crate::plan::UPDATE_HELPER);
+            } else if !with(|s| s.mp3_known) {
+                spawn_local(load_mp3());
+            }
             refresh_pair().await;
         }
         Err(e) => {
@@ -296,6 +378,37 @@ pub fn on_event(kind: &str, name: &str, _arg: &str, _value: &str) {
             host::file_forget();
             show("import-confirm", false);
             notice("import-notice", "Nothing changed.", "info");
+        }
+        ("click", "mp3-choose") => {
+            disable("mp3-choose", true);
+            notice("mp3-notice", "", "");
+            spawn_local(async {
+                match send("chooseMp3Folder", json!({})).await {
+                    Ok(choice) => poll_mp3(choice).await,
+                    Err(e) => {
+                        disable("mp3-choose", false);
+                        notice("mp3-notice", &e, "error");
+                    }
+                }
+            });
+        }
+        ("click", "mp3-reveal") => spawn_local(async {
+            if let Err(e) = send("revealMp3Folder", json!({})).await {
+                notice("mp3-notice", &e, "error");
+            }
+        }),
+        ("click", "mp3-off") | ("click", "mp3-on") => {
+            let off = name == "mp3-off";
+            disable(name, true);
+            spawn_local(async move {
+                match send(if off { "mp3TurnOff" } else { "mp3TurnOn" }, json!({})).await {
+                    Ok(_) => notice("mp3-notice", if off { "MP3 buttons are off on YouTube. Your MP3 files stay." } else { "MP3 buttons are on." }, "success"),
+                    Err(e) => notice("mp3-notice", &e, "error"),
+                }
+                refresh_pair().await;
+                disable("mp3-off", false);
+                disable("mp3-on", false);
+            });
         }
         ("click", "turn-off") => {
             disable("turn-off", true);

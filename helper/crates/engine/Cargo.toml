@@ -22,5 +22,8 @@ tempfile.workspace = true
 which.workspace = true
 unicode-normalization.workspace = true
 bytes.workspace = true
+[dev-dependencies]
+# Paused time for the MP3 queue's retry pauses.
+tokio = { workspace = true, features = ["test-util"] }
 [lints]
 workspace = true

@@ -1487,7 +1487,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scribe-common"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "dotenvy",
@@ -1505,7 +1505,7 @@ dependencies = [
 
 [[package]]
 name = "scribe-engine"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "bytes",
  "chrono",
@@ -1529,7 +1529,7 @@ dependencies = [
 
 [[package]]
 name = "scribe-helper"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "axum",
  "base64",
@@ -1557,7 +1557,7 @@ dependencies = [
 
 [[package]]
 name = "scribe-library"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "hex",
  "libc",

@@ -26,6 +26,7 @@ pub const I_COPY: &str = "M9 9h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1
 pub const I_CHECK: &str = "m5 12.5 4.5 4.5L19 7.5";
 pub const I_ALERT: &str = "M12 7.5v5.5M12 16.5v.01M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17Z";
 pub const I_PLUS: &str = "M12 5v14M5 12h14";
+pub const I_CLOSE: &str = "m7 7 10 10M17 7 7 17";
 pub const I_STOP: &str = "M7 7h10v10H7Z";
 pub const I_OPEN: &str = "M8 16 18 6M9 6h9v9";
 pub const I_BACK: &str = "m14 6-6 6 6 6";

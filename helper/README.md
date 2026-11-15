@@ -1,7 +1,9 @@
 # The Transcripts helper
 
 A native Rust program that does what a browser extension cannot: it runs yt-dlp and FFmpeg, sends the audio to your own
-Azure Speech resource, and writes transcripts to a folder you choose. The extension talks to it on `127.0.0.1:8765` and
+Azure Speech resource, and writes transcripts to a folder you choose. It also makes MP3s, with no Azure at all: yt-dlp's
+best audio, FFmpeg to MP3 (LAME VBR V0, about 245 kbit/s), ID3v2.3 tags (title, artist, album and year where yt-dlp
+knows them) and the thumbnail as the cover, into the MP3 folder you choose. The extension talks to it on `127.0.0.1:8765` and
 through native messaging (only to get its pairing token).
 
 This folder is its own Cargo workspace with its own lockfile, so the extension's crate never pulls these dependencies in.
@@ -35,6 +37,28 @@ cargo run --locked --release -p scribe-helper -- --root .. serve
 ```
 
 and paste a token into Settings → Manual pairing (`HELPER_TOKEN` in `.env`).
+
+## MP3 downloads
+
+`crates/engine/src/mp3.rs`: one download at a time, in its own queue beside the transcript queue, kept in
+`.data/mp3/jobs.json` (the MP3 folder in `.data/mp3/settings.json`). The file is written under a hidden name
+(`.redline-<job>.mp3.part`) in the MP3 folder, checked with FFprobe (an MP3 stream as long as the video), and only then
+gets its name: the video's title made safe for macOS and Windows, never replacing a file (`Title (2).mp3`). Cancel or a
+failure removes the hidden file; a restart removes any left behind and starts an interrupted download again. Network
+blips, timeouts, HTTP 5xx and googlevideo's 403 are retried after 5 s, 30 s and 2 min, YouTube's bot check after 20 s,
+1 min and 3 min; a private, members-only, age-restricted, region-blocked or removed video fails at once with that reason.
+
+Routes (all need the pairing token): `GET /mp3/settings`, `POST|GET /mp3/folder/choose` (the system folder dialog),
+`POST /mp3/folder/reveal`, `GET|POST /mp3/jobs` (`{video_id, again?}`; without a folder the dialog opens and the
+download waits for it, closing the dialog cancels it), `POST /mp3/status` (`{video_ids, list_ids?}`), `POST /mp3/videos/<id>/cancel|reveal`, `POST /mp3/playlists`
+(`{list_id, title?}`: lists the playlist with yt-dlp's flat listing and opens the folder dialog at the MP3 folder's new
+subfolder for it), `POST /mp3/playlists/<id>/stop|reveal`. Two downloads run at once. A playlist's MP3s are named
+`NN - Title.mp3` with album and track tags; a video already saved in the chosen folder (found by the source address in
+each MP3's own ID3 tag) is not downloaded again. Test builds (`loopback-speech`) answer the folder dialog from
+`SCRIBE_TEST_FOLDER_DIALOG` (`default`, `cancel` or a path), so tests never open one.
+`POST /queue/attention/dismiss` (`{ids}` or `{all:true}`) removes items from "needs attention" for good
+(`.data/attention-dismissed.json`); nothing is deleted, and a new attempt shows again. `/health` lists
+`capabilities` (`mp3`, `attention_dismiss`): the extension asks for an update when they are missing. 2.1.0 adds them.
 
 ## Costs and privacy
 

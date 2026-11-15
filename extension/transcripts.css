@@ -32,6 +32,52 @@
 #ytc .tsc-w svg{fill:none}
 .tsc-w[data-s=er]{color:var(--er)}
 #ytc .tsc-w[data-s=ok],#ytc .tsc-w[data-s=rm],#ytc .tsc-w[data-s=un],#ytc .tsc-w[data-s=wait]{color:var(--mu)}
+/* MP3 beside the Transcript chip: both sit in one group in the thumbnail's corner, MP3 first, the Transcript chip at
+   the edge where it always was. The MP3 chip wears the same clothes and follows the same rules (shown on hover and
+   focus, or while it has a state; hidden, it takes no clicks). The group itself never takes a click. */
+.tsg{position:absolute;z-index:2;top:6px;right:6px;display:flex;align-items:flex-start;gap:4px;pointer-events:none}
+.tsg>.tsc,.tsg>.tsm{position:relative;top:auto;right:auto}
+.rel .tsg{top:4px;right:4px}
+.plth .tsg{top:2px;right:2px;gap:2px}
+.tsm{position:absolute;z-index:2;top:6px;right:6px;display:flex;align-items:center;justify-content:center;gap:4px;box-sizing:border-box;min-width:22px;height:22px;padding:0 5px 0 4px;overflow:hidden;border:0;border-radius:6px;background:var(--sc);color:var(--tx);font-size:13px;font-weight:600;line-height:18px;font-variant-numeric:tabular-nums;white-space:nowrap;cursor:pointer;opacity:0;pointer-events:none;transition:opacity var(--d-hover) var(--e-out),background-color var(--d-hover) var(--e-out),transform var(--d-press) var(--e-out)}
+.tsm svg{display:block;flex:none;width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.tsm svg path,.tsm-w svg path{display:none}
+:is(.tsm,.tsm-w) svg .tsm-n{display:block}
+:is(.tsm,.tsm-w):is([data-s=ok],[data-s=er]) svg .tsm-n{display:none}
+:is(.tsm,.tsm-w)[data-s=ok] svg .tsc-c,:is(.tsm,.tsm-w)[data-s=er] svg .tsc-r{display:block}
+.tsm[data-s=on] svg,.tsm[data-s=wait] svg{display:none}
+.tsm-t:empty{display:none}
+@media (hover:hover){.c:hover .tsm,.pli:hover .tsm{opacity:1;pointer-events:auto;transition-duration:0s,var(--d-hover),var(--d-press)}}
+.tsm:focus-visible,.tsm[data-s]{opacity:1;pointer-events:auto}
+.tsm:focus-visible{transition:none}
+@media (hover:hover) and (pointer:fine){.tsm:hover{background:var(--hv);transition-duration:0s,0s,var(--d-press)}}
+.tsm:active{transform:scale(calc(1 - var(--pd-icon) * var(--mv)))}
+.tsm[data-s=on]::after,.tsm-w[data-s=on]::after{content:"";position:absolute;left:0;bottom:0;width:var(--p,0%);height:2px;background:var(--progress)}
+.tsm[data-s=ok],.tsm[data-s=un]{color:var(--mu)}
+.tsm[data-s=er]{color:var(--er)}
+.tsm[data-s=wait]{color:var(--mu);cursor:default}
+.rel .tsm{font-size:11.5px;height:20px;min-width:20px;padding:0 3px}
+.rel .tsm svg{width:12px;height:12px}
+.plth .tsm{height:18px;min-width:18px;padding:0 2px;border-radius:4px;font-size:11px}
+.plth .tsm svg{width:12px;height:12px}
+/* The watch page's MP3 button and its Download again, the row's own style. */
+#ytc .tsm-w{position:relative;overflow:hidden;font-variant-numeric:tabular-nums}
+#ytc .tsm-w svg,#ytc .tsm-a svg{fill:none}
+#ytc .tsm-w[data-s=er]{color:var(--er)}
+#ytc .tsm-w[data-s=ok],#ytc .tsm-w[data-s=un],#ytc .tsm-w[data-s=wait]{color:var(--mu)}
+#ytc .tsm-a{width:36px;padding:0;justify-content:center}
+#ytc .tsm-a[hidden]{display:none}
+/* A playlist's Download MP3s: the heading row's own button at its end; small in the watch page's playlist panel. The
+   progress line is the same signature as the chips'. */
+.tsm-pr{display:flex}
+#ytc .tsm-p{position:relative;overflow:hidden;font-variant-numeric:tabular-nums}
+#ytc .tsm-p svg{fill:none}
+#ytc .tsm-p[data-s=on]::after{content:"";position:absolute;left:0;bottom:0;width:var(--p,0%);height:2px;background:var(--progress)}
+#ytc .tsm-p[data-s=wait],#ytc .tsm-p[data-s=un]{color:var(--mu);cursor:default}
+#ytc .tsm-pc{position:relative;align-self:flex-start;display:inline-flex;align-items:center;gap:6px;height:28px;margin-top:6px;padding:0 10px;overflow:hidden;border:0;border-radius:14px;background:var(--cb);color:var(--tx);font-size:12px;font-weight:600;cursor:pointer;transition:background-color var(--d-hover) var(--e-out),transform var(--d-press) var(--e-out)}
+#ytc .tsm-pc svg{display:block;width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+@media (hover:hover) and (pointer:fine){#ytc .tsm-pc:hover{background:var(--hv);transition-duration:0s,var(--d-press)}}
+#ytc .tsm-pc:active{transform:scale(calc(1 - var(--pd) * var(--mv)))}
 /* The channel page's import controls, under its header. */
 .ch:has(.tsc-ch){flex-wrap:wrap}
 .tsc-ch{flex:1 0 100%;min-width:0}
