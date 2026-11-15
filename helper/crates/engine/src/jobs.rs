@@ -1508,9 +1508,9 @@ impl Engine {
     /// the person removed).
     fn attention(&self) -> Result<Value> {
         let result = self.queue_status(None)?;
-        let mp3 = self.inner.mp3.attention();
+        let (mp3, mp3_count) = self.inner.mp3.attention();
         Ok(
-            json!({"attention":result["attention"],"attention_count":result["attention_count"],"mp3_attention":mp3,"mp3_attention_count":mp3.len()}),
+            json!({"attention":result["attention"],"attention_count":result["attention_count"],"mp3_attention":mp3,"mp3_attention_count":mp3_count}),
         )
     }
     fn reconcile_library_folders(&self) -> Result<()> {

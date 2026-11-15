@@ -1373,7 +1373,11 @@ for a video whose last try was in a playlist. The popup's Retry on a failed play
 was asked (`/mp3/jobs/<id>/retry`: its playlist's folder, number and tags), and says so plainly when that folder was moved
 or deleted. One folder dialog is open at a time: asking for a single MP3 or the MP3 folder while a playlist's dialog is
 open answers at once with the reason (nothing waits for an answer meant for something else). Stop, a closed dialog and the
-helper stopping end a playlist's listing at once (its yt-dlp process group is stopped).
+helper stopping end a playlist's listing at once (its yt-dlp process group is stopped). A playlist whose folder goes
+while it runs stops once, with that reason, instead of every remaining video failing. Each video of a playlist moves its
+count from one final state to the next (a Stop racing a finished download counts it once, as saved), and Retry acts only
+on a failure. Each MP3 names the download that wrote it (`TXXX:redline_job`): after a crash only that file proves the
+download finished.
 
 **State that stays small.** A playlist's waiting videos are a compact list on its record, not job records; finished jobs are
 pruned as they finish; the record is written coalesced (at most twice a second, outside the lock) except for what the

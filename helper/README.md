@@ -55,7 +55,11 @@ download waits for it, closing the dialog cancels it), `POST /mp3/status` (`{vid
 subfolder for it), `POST /mp3/playlists/<id>/stop|reveal`. Two downloads run at once. A playlist's MP3s are named
 `NN - Title.mp3` with album and track tags; a video already saved in the chosen folder (found by the source address in
 each MP3's own ID3 tag) is not downloaded again. The source address goes into each MP3 as `TXXX:comment` (FFmpeg 7 cannot write
-a `COMM` frame); the "already saved" check reads either. `POST /mp3/jobs/<id>/retry` retries one failed download as it
+a `COMM` frame); the "already saved" check reads either. Each MP3 also carries `TXXX:redline_job`, the opaque id of the
+download that wrote it: after a crash only that download's own file counts as proof it finished (an older MP3 of the same
+video, as in Download again, does not), and a running playlist's waiting videos already in its folder are not fetched
+again. A playlist whose folder is moved or deleted while it runs stops once, with that reason (one item in "needs
+attention"); Retry acts only on a failed download (409 otherwise). `POST /mp3/jobs/<id>/retry` retries one failed download as it
 was asked (a playlist's video into its playlist's folder, or says that folder is gone); a single MP3 is always its own
 download into the MP3 folder.
 
